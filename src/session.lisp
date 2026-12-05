@@ -20,7 +20,8 @@
   (caps '() :type list)                 ; enabled IRCv3 caps
   (cap-negotiating-p nil :type boolean) ; between CAP LS and CAP END
   (registered-p nil :type boolean)
-  (channels '() :type list))            ; joined channel names
+  (channels '() :type list)             ; joined channel names
+  (flood-timestamps '() :type list))     ; recent command times for flood control
 
 (defun next-uid ()
   "Generate the next session UID under the UID lock."

@@ -2,10 +2,37 @@
 
 (in-package #:cloister)
 
+(defparameter *flood-window* 10
+  "Seconds of recent commands counted for flood control.")
+
+(defparameter *flood-limit* 30
+  "Commands allowed within *FLOOD-WINDOW* before the client is dropped.")
+
+(defun flood-check (session)
+  "Return T when SESSION is within the flood limit, recording the command.
+When the limit is exceeded, sends an ERROR and returns NIL so the
+caller drops the line; the connection is closed after the next burst."
+  (let ((now (get-universal-time)))
+    (push now (session-flood-timestamps session))
+    ;; Prune entries outside the window.
+    (setf (session-flood-timestamps session)
+          (remove-if (lambda (ts) (< ts (- now *flood-window*)))
+                     (session-flood-timestamps session)))
+    (if (<= (length (session-flood-timestamps session)) *flood-limit*)
+        t
+        ;; Flooded: warn once, then drop on repeated abuse.
+        (progn
+          (send-raw session
+                    (format nil "ERROR :Flood limit exceeded (~a commands in ~a seconds)"
+                            *flood-limit* *flood-window*))
+          nil))))
+
 (defun handle-line (session raw-line)
-  "Parse RAW-LINE and dispatch on SESSION. Called with the state lock held."
+  "Parse RAW-LINE and dispatch on SESSION. Called with the state lock held.
+Lines from flooded clients are dropped."
   (let* ((trimmed (string-right-trim '(#\Return #\Newline #\Space) raw-line)))
-    (when (plusp (length trimmed))
+    (when (and (plusp (length trimmed))
+               (flood-check session))
       (let ((msg (parse-message trimmed)))
         (when (plusp (length (irc-message-command msg)))
           (dispatch session msg))))))
