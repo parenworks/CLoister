@@ -5,7 +5,7 @@
 (defparameter *supported-caps*
   '("account-notify" "account-tag" "away-notify" "batch"
     "echo-message" "extended-join" "labeled-response"
-    "message-tags" "multi-prefix" "server-time")
+    "message-tags" "multi-prefix" "sasl" "server-time")
   "IRCv3 capabilities CLoister offers to clients.")
 
 (defun cap-ls (session &optional version-param)

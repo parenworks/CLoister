@@ -20,7 +20,12 @@ personal network.")
   "A channel and its membership."
   name                                 ; display name (as first joined)
   topic
-  (members '() :type list))            ; list of UIDs
+  (members '() :type list)             ; list of UIDs
+  (operators '() :type list)           ; list of UIDs with +o
+  (voiced '() :type list)              ; list of UIDs with +v
+  (key nil :type (or null string))     ; channel key (+k)
+  (limit nil :type (or null integer))  ; member limit (+l)
+  (bans '() :type list))               ; ban masks (+b)
 
 (defun irc-downcase (string)
   "ASCII casemapping fold for nick/channel comparison."

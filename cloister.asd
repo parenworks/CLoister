@@ -16,6 +16,7 @@ server-time, batch, echo-message, and draft/multiline."
                "split-sequence"
                "alexandria"
                "ironclad"
+               "cl-base64"
                "local-time")
   :serial t
   :components

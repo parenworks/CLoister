@@ -47,6 +47,8 @@ Lines from flooded clients are dropped."
       ((string= command "NICK") (cmd-nick session (first params)))
       ((string= command "USER") (cmd-user session (first params) (fourth params)))
       ((string= command "CAP") (cmd-cap session params))
+      ((string= command "AUTHENTICATE")
+       (cmd-authenticate session (first params)))
       ((string= command "PING")
        (send-server session "PONG ~a :~a" (config-name *config*)
                     (or (first params) (config-name *config*))))
@@ -59,7 +61,7 @@ Lines from flooded clients are dropped."
       ((string= command "PRIVMSG") (cmd-message session "PRIVMSG" (first params) (second params)))
       ((string= command "NOTICE") (cmd-message session "NOTICE" (first params) (second params)))
       ((string= command "TOPIC") (cmd-topic session (first params) (second params)))
-      ((string= command "MODE") (cmd-mode session (first params)))
+      ((string= command "MODE") (cmd-mode session params))
       ((string= command "WHO") (cmd-who session (first params)))
       ((string= command "AWAY") (cmd-away session (first params)))
       ((string= command "BATCH") (cmd-batch session params))
@@ -231,164 +233,103 @@ negotiation has ended."
            (send-numeric session "332" channel-name (channel-topic channel))
            (send-numeric session "331" channel-name "No topic is set"))))))
 
-(defun cmd-mode (session target)
-  (cond
-    ((and target (valid-channel-name-p target))
-     (send-numeric session "324" target "+nt"))
-    (t
-     (send-numeric session "221" "+"))))
+(defun cmd-mode (session params)
+  "Handle MODE queries and changes."
+  (let* ((target (first params))
+         (mode-string (second params)))
+    (if (and target (valid-channel-name-p target))
+        (let ((channel (gethash (irc-downcase target) *channels*)))
+          (cond
+            ((null mode-string)
+             (send-numeric session "324" target (channel-modes-string channel)))
+            (t
+             (if (member (session-uid session) (channel-members channel) :test #'string=)
+                 (apply-channel-modes session channel target mode-string (cddr params))
+                 (send-numeric session "482" target "You're not channel operator"))))
+        ;; User mode query
+        (send-numeric session "221" "+"))))
 
-(defun cmd-who (session target)
-  (let ((channel (and target (gethash (irc-downcase target) *channels*))))
-    (if channel
-        (progn
-          (dolist (member (channel-members-sessions channel))
-            (send-numeric session "352" target
-                          (session-user member) (session-host member)
-                          (config-name *config*) (session-nick member)
-                          "H" "0 " (session-realname member)))
-          (send-numeric session "315" target "End of WHO list"))
-        (send-numeric session "315" (or target "*") "End of WHO list"))))
+(defun channel-modes-string (channel)
+  "Return the current mode string for CHANNEL."
+  (let ((modes "+nt"))
+    ;; Build from stored channel data
+    (when (channel-key channel) (setf modes (concatenate 'string modes "k")))
+    (when (channel-limit channel) (setf modes (concatenate 'string modes "l")))
+    modes))
 
-(defun cmd-quit (session &optional reason)
-  "Broadcast QUIT to the session's channels and remove it.
-The listener reaps the socket when its read loop sees the closed stream."
-  (broadcast-to-channels
-   session
-   (format nil ":~a QUIT :~a" (session-prefix session)
-           (or reason "Client quit")))
-  (remove-session session)
-  (handler-case
-      (progn (force-output (session-stream session))
-             (close (session-stream session) :abort t))
-    (error () nil)))
-
-
-;;; --- AWAY / presence ---
-
-(defun cmd-away (session &optional message)
-  "Handle AWAY: set/clear away status and notify shared channels."
-  (let ((away-p (and message (plusp (length message)))))
-    (setf (session-away-p session) away-p)
-    (setf (session-away-message session) (and away-p message))
-    (if away-p
-        (send-numeric session "306" "You have been marked as being away")
-        (send-numeric session "305" "You are no longer marked as being away"))
-    ;; Notify shared channels when away-notify is negotiated
-    (dolist (channel-name (session-channels session))
-      (let ((channel (gethash (irc-downcase channel-name) *channels*)))
-        (when channel
-          (dolist (member (channel-members-sessions channel))
-            (when (and (not (string= (session-uid member) (session-uid session)))
-                       (member "away-notify" (session-caps member) :test #'string=))
-              (send-raw member
-                        (format nil ":~a AWAY~@[ :~a~]"
-                                (session-prefix session)
-                                (and away-p message))))))))))
-
-;;; --- WHOIS ---
-
-(defun cmd-whois (session target)
-  "Minimal WHOIS: nick, user, host, realname, channels."
-  (let ((target-session (and target (find-session-by-nick target))))
-    (if target-session
-        (let ((nick (session-nick target-session)))
-          (send-numeric session "311" nick (session-user target-session)
-                        (session-host target-session) "*" (session-realname target-session))
-          ;; Channels
-          (let ((channels '()))
-            (dolist (channel-name (session-channels target-session))
-              (push (if (session-away-p target-session)
-                        (format nil "-~a" channel-name)
-                        channel-name)
-                    channels))
-            (when channels
-              (send-numeric session "319" nick (format nil "~{~a~^ ~}" (nreverse channels)))))
-          (send-numeric session "312" nick (config-name *config*) "CLoist IRC server")
-          (when (session-away-p target-session)
-            (send-numeric session "301" nick (or (session-away-message target-session) "Away")))
-          (send-numeric session "318" nick "End of /WHOIS list"))
-        (progn
-          (send-numeric session "401" (or target "?") "No such nick/channel")
-          (send-numeric session "318" (or target "?") "End of /WHOIS list")))))
-
-
-;;; --- BATCH / draft/multiline ---
-
-(defvar *active-multiline-batches* (make-hash-table :test #'equal)
-  "Active draft/multiline batches, keyed by batch reference.
-Value: (conn target lines).")
-
-(defun cmd-batch (session params)
-  "Handle BATCH commands: open/close draft/multiline batches."
-  (let* ((ref (first params))
-         (starting (and ref (plusp (length ref)) (char= (char ref 0) #\+)))
-         (batch-id (and ref (if starting (subseq ref 1) ref))))
-    (if starting
-        ;; BATCH +ref draft/multiline #target
-        (let* ((batch-type (second params))
-               (target (third params)))
-          (when (and batch-type (string= batch-type "draft/multiline") target)
-            (setf (gethash batch-id *active-multiline-batches*)
-                  (list session target '()))))
-        ;; BATCH -ref : deliver
-        (let ((batch (gethash batch-id *active-multiline-batches*)))
-          (when batch
-            (remhash batch-id *active-multiline-batches*)
-            (destructuring-bind (source target lines) batch
-              (declare (ignore source))
-              (relay-multiline session target (nreverse lines))))))))
-
-(defun relay-multiline (source target lines)
-  "Relay a completed multiline batch to members of TARGET.
-Members with draft/multiline get the batch; others get per-line PRIVMSGs."
-  (let ((channel (gethash (irc-downcase target) *channels*)))
-    (when channel
-      (let ((prefix (session-prefix source)))
+(defun apply-channel-modes (session channel target mode-string args)
+  "Apply mode changes to CHANNEL and broadcast them."
+  (let ((adding t)
+         (broadcast-modes "")
+         (broadcast-args '())
+         (arg-pos 0))
+    (loop for c across mode-string
+          do (case c
+               (#\+ (setf adding t))
+               (#\- (setf adding nil))
+               ;; Modes with arguments
+               ((#\o #\v #\k #\l #\b)
+                (let ((arg (nth arg-pos args)))
+                  (when arg
+                    (incf arg-pos)
+                    (push (format nil "~a~a" (if adding "+" "-") c)
+                          broadcast-modes)
+                    (push arg broadcast-args)
+                    (apply-single-mode channel c adding arg))))
+               ;; Flag-only modes
+               (t
+                (push (format nil "~a~a" (if adding "+" "-") c)
+                      broadcast-modes)))))
+    ;; Broadcast to all channel members
+    (when (> (length broadcast-modes) 0)
+      (let ((mode-str (apply #'concatenate 'string (nreverse broadcast-modes)))
+            (arg-str (nreverse broadcast-args)))
         (dolist (member (channel-members-sessions channel))
-          (relay-multiline-to member source prefix target lines))))))
+          (send-raw member
+                    (format nil ":~a MODE ~a ~a~@[ ~a~]"
+                            (session-prefix session)
+                            target
+                            mode-str
+                            (when arg-str
+                              (format nil "~{~a~^ ~}" arg-str)))))))))
 
-(defun relay-multiline-to (member source prefix target lines)
-  "Relay one multiline batch to a single MEMBER."
-  (when (and member (session-stream member))
-    (when (or (not (string= (session-uid member) (session-uid source)))
-              (member "echo-message" (session-caps member) :test #'string=))
-      (if (member "draft/multiline" (session-caps member) :test #'string=)
-          (send-multiline-batch member prefix target lines)
-          (send-multiline-per-line member source prefix target lines)))))
-
-(defun send-multiline-batch (member prefix target lines)
-  "Send a draft/multiline batch to MEMBER."
-  (let* ((batch-ref (format nil "cl~36,'0R" (random 999999)))
-         (tags (stamp-tags nil)))
-    (send-raw member
-              (format nil "@batch=+~a;~a BATCH +~a draft/multiline ~a"
-                      batch-ref (format-tags tags) batch-ref target))
-    (dolist (line lines)
-      (send-raw member
-                (format nil "@batch=~a :~a PRIVMSG ~a :~a"
-                        batch-ref prefix target line)))
-    (send-raw member (format nil "BATCH -~a" batch-ref))))
-
-(defun send-multiline-per-line (member source prefix target lines)
-  "Send per-line PRIVMSGs to MEMBER as fallback."
-  (let ((tags (stamp-tags source)))
-    (dolist (line lines)
-      (send-tagged member
-                   (format nil ":~a PRIVMSG ~a :~a" prefix target line)
-                   tags))))
-
-
-;;; --- labeled-response ---
-
-(defun wrap-labeled-response (session label thunk)
-  "Run THUNK, capturing output sent to SESSION, and wrap it in a
-labeled-response batch when the session negotiated it."
-  (if (and label (member "labeled-response" (session-caps session)
-                         :test #'string=))
-      ;; Send BATCH +label around the output
-      (progn
-        (send-raw session (format nil "BATCH +~a" label))
-        (funcall thunk)
-        (send-raw session (format nil "BATCH -~a" label)))
-      (funcall thunk)))
+(defun apply-single-mode (channel mode adding arg)
+  "Apply a single mode change to CHANNEL."
+  (case mode
+    ;; +o / -o: operator status
+    (#\o
+     (let ((target-session (find-session-by-nick arg)))
+       (when (and target-session
+                  (member (session-uid target-session)
+                          (channel-members channel) :test #'string=))
+         (if adding
+             (pushnew (session-uid target-session)
+                      (channel-operators channel) :test #'string=)
+             (setf (channel-operators channel)
+                   (remove (session-uid target-session)
+                           (channel-operators channel) :test #'string=))))))
+    ;; +v / -v: voice status
+    (#\v
+     (let ((target-session (find-session-by-nick arg)))
+       (when (and target-session
+                  (member (session-uid target-session)
+                          (channel-members channel) :test #'string=))
+         (if adding
+             (pushnew (session-uid target-session)
+                      (channel-voiced channel) :test #'string=)
+             (setf (channel-voiced channel)
+                   (remove (session-uid target-session)
+                          (channel-voiced channel) :test #'string=))))))
+    ;; +k / -k: channel key
+    (#\k
+     (setf (channel-key channel) (if adding arg nil)))
+    ;; +l / -l: member limit
+    (#\l
+     (setf (channel-limit channel)
+           (if adding (parse-integer arg :junk-allowed t) nil)))
+    ;; +b / -b: ban mask
+    (#\b
+     (if adding
+         (pushnew arg (channel-bans channel) :test #'string=)
+         (setf (channel-bans channel)
+               (remove arg (channel-bans channel) :test #'string=))))))
