@@ -41,10 +41,13 @@ write lock. Dead streams are ignored (the reader thread will reap them)."
    :format '(:year "-" (:month 2) "-" (:day 2) "T"
              (:hour 2) ":" (:min 2) ":" (:sec 2) "." (:msec 3) "Z")))
 
-(defun stamp-tags (&optional extra)
-  "Return a tags alist with fresh msgid and time, plus EXTRA."
+(defun stamp-tags (session &optional extra)
+  "Return a tags alist with fresh msgid, time, and account when
+the source SESSION has one, plus EXTRA."
   `(("msgid" . ,(new-msgid))
     ("time" . ,(server-time-string))
+    ,@(when (and session (session-account session))
+        `(("account" . ,(session-account session))))
     ,@extra))
 
 (defun tags-prefix (tags)
@@ -76,7 +79,7 @@ handling - the caller composes delivery per recipient."
   "Fan LINE out to every member of CHANNEL except SOURCE, stamping
 fresh msgid/time tags per recipient. SOURCE's own copy is delivered
 only when it negotiated echo-message."
-  (let ((tags (stamp-tags)))
+  (let ((tags (stamp-tags source)))
     (dolist (member (channel-members-sessions channel))
       (when (and member (session-stream member))
         (when (or (not (string= (session-uid member) (session-uid source)))

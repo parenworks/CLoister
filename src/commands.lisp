@@ -61,6 +61,9 @@ Lines from flooded clients are dropped."
       ((string= command "TOPIC") (cmd-topic session (first params) (second params)))
       ((string= command "MODE") (cmd-mode session (first params)))
       ((string= command "WHO") (cmd-who session (first params)))
+      ((string= command "AWAY") (cmd-away session (first params)))
+      ((string= command "BATCH") (cmd-batch session params))
+      ((string= command "WHOIS") (cmd-whois session (first params)))
       ((string= command "QUIT") (cmd-quit session (second params)))
       ((string= command "NICK"))                  ; handled above
       (t (send-numeric session "421" command "Unknown command")))))
@@ -146,9 +149,15 @@ negotiation has ended."
              (push name (session-channels session))
              ;; Broadcast the JOIN to all members including the joiner
              (dolist (member (channel-members-sessions channel))
-               (send-raw member
-                         (format nil ":~a JOIN ~a"
-                                 (session-prefix session) name)))
+               (if (member "extended-join" (session-caps member) :test #'string=)
+                   (send-raw member
+                             (format nil ":~a JOIN ~a ~a :~a"
+                                     (session-prefix session) name
+                                     (or (session-account session) "*")
+                                     (or (session-realname session) "")))
+                   (send-raw member
+                             (format nil ":~a JOIN ~a"
+                                     (session-prefix session) name))))
              ;; Topic if set
              (when (channel-topic channel)
                (send-numeric session "332" name (channel-topic channel)))
@@ -253,3 +262,133 @@ The listener reaps the socket when its read loop sees the closed stream."
       (progn (force-output (session-stream session))
              (close (session-stream session) :abort t))
     (error () nil)))
+
+
+;;; --- AWAY / presence ---
+
+(defun cmd-away (session &optional message)
+  "Handle AWAY: set/clear away status and notify shared channels."
+  (let ((away-p (and message (plusp (length message)))))
+    (setf (session-away-p session) away-p)
+    (setf (session-away-message session) (and away-p message))
+    (if away-p
+        (send-numeric session "306" "You have been marked as being away")
+        (send-numeric session "305" "You are no longer marked as being away"))
+    ;; Notify shared channels when away-notify is negotiated
+    (dolist (channel-name (session-channels session))
+      (let ((channel (gethash (irc-downcase channel-name) *channels*)))
+        (when channel
+          (dolist (member (channel-members-sessions channel))
+            (when (and (not (string= (session-uid member) (session-uid session)))
+                       (member "away-notify" (session-caps member) :test #'string=))
+              (send-raw member
+                        (format nil ":~a AWAY~@[ :~a~]"
+                                (session-prefix session)
+                                (and away-p message))))))))))
+
+;;; --- WHOIS ---
+
+(defun cmd-whois (session target)
+  "Minimal WHOIS: nick, user, host, realname, channels."
+  (let ((target-session (and target (find-session-by-nick target))))
+    (if target-session
+        (let ((nick (session-nick target-session)))
+          (send-numeric session "311" nick (session-user target-session)
+                        (session-host target-session) "*" (session-realname target-session))
+          ;; Channels
+          (let ((channels '()))
+            (dolist (channel-name (session-channels target-session))
+              (push (if (session-away-p target-session)
+                        (format nil "-~a" channel-name)
+                        channel-name)
+                    channels))
+            (when channels
+              (send-numeric session "319" nick (format nil "~{~a~^ ~}" (nreverse channels)))))
+          (send-numeric session "312" nick (config-name *config*) "CLoist IRC server")
+          (when (session-away-p target-session)
+            (send-numeric session "301" nick (or (session-away-message target-session) "Away")))
+          (send-numeric session "318" nick "End of /WHOIS list"))
+        (progn
+          (send-numeric session "401" (or target "?") "No such nick/channel")
+          (send-numeric session "318" (or target "?") "End of /WHOIS list")))))
+
+
+;;; --- BATCH / draft/multiline ---
+
+(defvar *active-multiline-batches* (make-hash-table :test #'equal)
+  "Active draft/multiline batches, keyed by batch reference.
+Value: (conn target lines).")
+
+(defun cmd-batch (session params)
+  "Handle BATCH commands: open/close draft/multiline batches."
+  (let* ((ref (first params))
+         (starting (and ref (plusp (length ref)) (char= (char ref 0) #\+)))
+         (batch-id (and ref (if starting (subseq ref 1) ref))))
+    (if starting
+        ;; BATCH +ref draft/multiline #target
+        (let* ((batch-type (second params))
+               (target (third params)))
+          (when (and batch-type (string= batch-type "draft/multiline") target)
+            (setf (gethash batch-id *active-multiline-batches*)
+                  (list session target '()))))
+        ;; BATCH -ref : deliver
+        (let ((batch (gethash batch-id *active-multiline-batches*)))
+          (when batch
+            (remhash batch-id *active-multiline-batches*)
+            (destructuring-bind (source target lines) batch
+              (declare (ignore source))
+              (relay-multiline session target (nreverse lines))))))))
+
+(defun relay-multiline (source target lines)
+  "Relay a completed multiline batch to members of TARGET.
+Members with draft/multiline get the batch; others get per-line PRIVMSGs."
+  (let ((channel (gethash (irc-downcase target) *channels*)))
+    (when channel
+      (let ((prefix (session-prefix source)))
+        (dolist (member (channel-members-sessions channel))
+          (relay-multiline-to member source prefix target lines))))))
+
+(defun relay-multiline-to (member source prefix target lines)
+  "Relay one multiline batch to a single MEMBER."
+  (when (and member (session-stream member))
+    (when (or (not (string= (session-uid member) (session-uid source)))
+              (member "echo-message" (session-caps member) :test #'string=))
+      (if (member "draft/multiline" (session-caps member) :test #'string=)
+          (send-multiline-batch member prefix target lines)
+          (send-multiline-per-line member source prefix target lines)))))
+
+(defun send-multiline-batch (member prefix target lines)
+  "Send a draft/multiline batch to MEMBER."
+  (let* ((batch-ref (format nil "cl~36,'0R" (random 999999)))
+         (tags (stamp-tags nil)))
+    (send-raw member
+              (format nil "@batch=+~a;~a BATCH +~a draft/multiline ~a"
+                      batch-ref (format-tags tags) batch-ref target))
+    (dolist (line lines)
+      (send-raw member
+                (format nil "@batch=~a :~a PRIVMSG ~a :~a"
+                        batch-ref prefix target line)))
+    (send-raw member (format nil "BATCH -~a" batch-ref))))
+
+(defun send-multiline-per-line (member source prefix target lines)
+  "Send per-line PRIVMSGs to MEMBER as fallback."
+  (let ((tags (stamp-tags source)))
+    (dolist (line lines)
+      (send-tagged member
+                   (format nil ":~a PRIVMSG ~a :~a" prefix target line)
+                   tags))))
+
+
+;;; --- labeled-response ---
+
+(defun wrap-labeled-response (session label thunk)
+  "Run THUNK, capturing output sent to SESSION, and wrap it in a
+labeled-response batch when the session negotiated it."
+  (if (and label (member "labeled-response" (session-caps session)
+                         :test #'string=))
+      ;; Send BATCH +label around the output
+      (progn
+        (send-raw session (format nil "BATCH +~a" label))
+        (funcall thunk)
+        (send-raw session (format nil "BATCH -~a" label)))
+      (funcall thunk)))

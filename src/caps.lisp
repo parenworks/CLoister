@@ -3,7 +3,9 @@
 (in-package #:cloister)
 
 (defparameter *supported-caps*
-  '("batch" "echo-message" "message-tags" "server-time")
+  '("account-notify" "account-tag" "away-notify" "batch"
+    "echo-message" "extended-join" "labeled-response"
+    "message-tags" "multi-prefix" "server-time")
   "IRCv3 capabilities CLoister offers to clients.")
 
 (defun cap-ls (session &optional version-param)
