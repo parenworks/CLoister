@@ -78,7 +78,9 @@ handling - the caller composes delivery per recipient."
 (defun deliver-to-channel (channel source line)
   "Fan LINE out to every member of CHANNEL except SOURCE, stamping
 fresh msgid/time tags per recipient. SOURCE's own copy is delivered
-only when it negotiated echo-message."
+only when it negotiated echo-message. Messages are recorded to
+channel history for CHATHISTORY replay."
+  (record-channel-history channel source line)
   (let ((tags (stamp-tags source)))
     (dolist (member (channel-members-sessions channel))
       (when (and member (session-stream member))

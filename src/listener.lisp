@@ -11,6 +11,15 @@
 (defvar *connection-threads* '()
   "Active per-connection reader threads.")
 
+(defvar *ssl-context* nil
+  "TLS context when the server runs with TLS.")
+
+(defvar *tls-cert* nil
+  "Path to the TLS certificate.")
+
+(defvar *tls-key* nil
+  "Path to the TLS private key.")
+
 (defun connection-loop (session)
   "Read lines from SESSION's stream and dispatch them.
 The socket's external format handles CRLF, so read-line yields clean
@@ -51,9 +60,15 @@ The accepted socket is itself the stream (gray stream, CRLF aware)."
                (host (handler-case
                          (format nil "~a" (iolib:remote-host socket))
                        (error () "unknown")))
+               (stream (if *ssl-context*
+                           (cl+ssl:with-global-context (*ssl-context*)
+                             (cl+ssl:make-ssl-server-stream
+                              (iolib:socket-os-fd socket)
+                              :external-format '(:utf-8 :eol-style :crlf)))
+                           socket))
                session)
           (bt:with-lock-held (*state-lock*)
-            (setf session (make-client-session socket host))
+            (setf session (make-client-session stream host))
             (add-session session))
           (let ((thread (bt:make-thread
                          (lambda () (connection-loop session))
@@ -62,8 +77,9 @@ The accepted socket is itself the stream (gray stream, CRLF aware)."
               (push thread *connection-threads*))))
       (error () (return)))))
 
-(defun start (&key (host nil) (port nil))
-  "Start the CLoister server. HOST and PORT default to the config."
+(defun start (&key (host nil) (port nil) (tls-cert nil) (tls-key nil))
+  "Start the CLoister server. HOST and PORT default to the config.
+When TLS-CERT and TLS-KEY are provided, wrap the listener in TLS."
   (when *server-socket* (error "CLoister is already running"))
   (let ((listen-host (or host (config-host *config*)))
         (listen-port (or port (config-port *config*))))
@@ -82,6 +98,12 @@ The accepted socket is itself the stream (gray stream, CRLF aware)."
          (iolib:lookup-hostname listen-host))
      :port listen-port)
     (iolib:listen-on *server-socket* :backlog 10)
+    ;; Set up TLS context if certificates provided
+    (when (and tls-cert tls-key)
+      (setf *ssl-context*
+            (cl+ssl:make-context :verify-mode cl+ssl:+ssl-verify-none+))
+      (setf *tls-cert* tls-cert)
+      (setf *tls-key* tls-key))
     (setf *accept-thread*
           (bt:make-thread #'accept-loop :name "cloister-accept"))
     (format *error-output* "~&[cloister] Listening on ~a:~a~%"

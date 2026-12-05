@@ -25,7 +25,9 @@ personal network.")
   (voiced '() :type list)              ; list of UIDs with +v
   (key nil :type (or null string))     ; channel key (+k)
   (limit nil :type (or null integer))  ; member limit (+l)
-  (bans '() :type list))               ; ban masks (+b)
+  (bans '() :type list)               ; ban masks (+b)
+  (history (make-array 0 :adjustable t :fill-pointer 0)
+           :type vector))               ; message history ring buffer
 
 (defun irc-downcase (string)
   "ASCII casemapping fold for nick/channel comparison."

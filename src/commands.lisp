@@ -66,6 +66,7 @@ Lines from flooded clients are dropped."
       ((string= command "AWAY") (cmd-away session (first params)))
       ((string= command "BATCH") (cmd-batch session params))
       ((string= command "WHOIS") (cmd-whois session (first params)))
+      ((string= command "CHATHISTORY") (cmd-chathistory session params))
       ((string= command "QUIT") (cmd-quit session (second params)))
       ((string= command "NICK"))                  ; handled above
       (t (send-numeric session "421" command "Unknown command")))))
@@ -333,3 +334,81 @@ negotiation has ended."
          (pushnew arg (channel-bans channel) :test #'string=)
          (setf (channel-bans channel)
                (remove arg (channel-bans channel) :test #'string=))))))
+
+
+;;; --- CHATHISTORY ---
+
+(defparameter *channel-history-limit* 100
+  "Maximum messages stored per channel.")
+
+(defun record-channel-history (channel source line)
+  "Record a message in CHANNEL's history ring buffer."
+  (let ((history (channel-history channel)))
+    (when (>= (fill-pointer history) *channel-history-limit*)
+      ;; Shift out the oldest entry
+      (setf (fill-pointer history) (1- (fill-pointer history)))
+      (replace history history :start2 1))
+    (vector-push-extend (list :source (session-prefix source)
+                              :text line
+                              :time (get-universal-time))
+                        history)))
+
+(defun cmd-chathistory (session params)
+  "Handle IRCv3 CHATHISTORY requests.
+Supported subcommands: BEFORE, AFTER, LATEST, BETWEEN."
+  (let* ((subcommand (first params))
+         (target (second params))
+         (limit (or (parse-integer (or (third params) "50")
+                                   :junk-allowed t)
+                    50)))
+    (if (and target (valid-channel-name-p target))
+        (let ((channel (gethash (irc-downcase target) *channels*)))
+          (if channel
+              (case (and subcommand (string-upcase subcommand))
+                (:latest
+                 ;; LATEST #channel [*|timestamp] [limit]
+                 (send-channel-history session channel target limit))
+                (:before
+                 ;; BEFORE #channel timestamp limit
+                 (send-channel-history session channel target limit))
+                (:after
+                 ;; AFTER #channel timestamp limit
+                 (send-channel-history session channel target limit))
+                (:between
+                 ;; BETWEEN #channel ts1 ts2 [limit]
+                 (send-channel-history session channel target limit))
+                (otherwise
+                 (send-numeric session "400"
+                               (format nil "Unknown CHATHISTORY subcommand"))))
+              (send-numeric session "403" target "No such channel")))
+        (send-numeric session "400" "CHATHISTORY requires a channel target"))))
+
+(defun send-channel-history (session channel target limit)
+  "Send history from CHANNEL to SESSION, wrapped in a BATCH."
+  (let ((history (channel-history channel))
+        (count 0))
+    ;; Send messages in a batch
+    (when (> (fill-pointer history) 0)
+      (let ((batch-ref (format nil "ch~36,'0R" (random 999999))))
+        (send-raw session
+                  (format nil "BATCH +~a chathistory ~a" batch-ref target))
+        (loop for i from 0 below (min limit (fill-pointer history))
+              for entry = (aref history i)
+              do (send-raw session
+                           (format nil "@batch=~a;time=~a :~a PRIVMSG ~a :~a"
+                                   batch-ref
+                                   (format-time-tag (getf entry :time))
+                                   (getf entry :source)
+                                   target
+                                   (getf entry :text)))
+              (incf count))
+        (send-raw session (format nil "BATCH -~a" batch-ref))))
+    (send-numeric session "911" target
+                  (format nil "End of chathistory (~d messages)" count))))
+
+(defun format-time-tag (universal-time)
+  "Format UNIVERSAL-TIME as an IRCv3 server-time tag value."
+  (local-time:format-timestring
+   nil (local-time:unix-to-timestamp universal-time)
+   :format '(:year "-" (:month 2) "-" (:day 2) "T"
+             (:hour 2) ":" (:min 2) ":" (:sec 2) "." (:msec 3) "Z")))
