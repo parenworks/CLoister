@@ -67,6 +67,7 @@ Lines from flooded clients are dropped."
       ((string= command "BATCH") (cmd-batch session params))
       ((string= command "WHOIS") (cmd-whois session (first params)))
       ((string= command "CHATHISTORY") (cmd-chathistory session params))
+      ((string= command "MONITOR") (cmd-monitor session params))
       ((string= command "QUIT") (cmd-quit session (second params)))
       ((string= command "NICK"))                  ; handled above
       (t (send-numeric session "421" command "Unknown command")))))
@@ -412,3 +413,97 @@ Supported subcommands: BEFORE, AFTER, LATEST, BETWEEN."
    nil (local-time:unix-to-timestamp universal-time)
    :format '(:year "-" (:month 2) "-" (:day 2) "T"
              (:hour 2) ":" (:min 2) ":" (:sec 2) "." (:msec 3) "Z")))
+
+
+;;; --- MONITOR ---
+
+(defstruct monitor-entry
+  "A MONITOR watch entry."
+  nick                                    ; nick being watched
+  online-p                                ; T when currently connected
+  watchers)                               ; list of sessions watching
+
+(defun cmd-monitor (session params)
+  "Handle IRCv3 MONITOR subcommands."
+  (let* ((subcmd (and params (string-upcase (first params))))
+         (target (and params (second params))))
+    (case (intern (or subcmd "") (find-package :keyword))
+      (:+ (monitor-add session target))
+      (:- (monitor-remove session target))
+      (:c (monitor-clear session))
+      (:l (monitor-list session))
+      (:s (monitor-status session))
+      (otherwise
+       (send-numeric session "416"
+                     "MONITOR command must be +, -, C, L, or S")))))
+
+(defun monitor-add (session target)
+  "Add TARGET nick to SESSION's monitor list."
+  (cond
+    ((or (null target) (zerop (length target)))
+     (send-numeric session "431" "No nickname given"))
+    ((>= (length target) 30)
+     (send-numeric session "434" target "Nick too long"))
+    (t
+     (let ((online (find-session-by-nick target)))
+       ;; Notify the watcher immediately
+       (if online
+           (send-raw session
+                     (format nil ":~a!~a@~a ONLINE ~a"
+                             (session-nick online)
+                             (session-user online)
+                             (session-host online)
+                             target))
+           (send-raw session (format nil ":~a OFFLINE ~a"
+                                      (config-name *config*) target)))
+       ;; Store the watch
+       (pushnew target (session-monitors session) :test #'string=)))))
+
+(defun monitor-remove (session target)
+  "Remove TARGET nick from SESSION's monitor list."
+  (when target
+    (setf (session-monitors session)
+          (remove target (session-monitors session) :test #'string=))))
+
+(defun monitor-clear (session)
+  "Clear SESSION's monitor list."
+  (setf (session-monitors session) '()))
+
+(defun monitor-list (session)
+  "List SESSION's monitored nicks."
+  (if (session-monitors session)
+      (send-numeric session "732"
+                    (format nil "~{~a~^,~}" (session-monitors session)))
+      (send-numeric session "732" ""))
+  (send-numeric session "733" "End of MONITOR list"))
+
+(defun monitor-status (session)
+  "Report online/offline status for all monitored nicks."
+  (dolist (nick (session-monitors session))
+    (let ((online (find-session-by-nick nick)))
+      (if online
+          (send-raw session
+                    (format nil ":~a!~a@~a ONLINE ~a"
+                            (session-nick online)
+                            (session-user online)
+                            (session-host online)
+                            nick))
+          (send-raw session (format nil ":~a OFFLINE ~a"
+                                    (config-name *config*) nick)))))
+  (send-numeric session "731" "End of MONITOR status"))
+
+(defun notify-monitors (nick online-p)
+  "Notify all sessions monitoring NICK when its status changes."
+  (let ((online-session (and online-p (find-session-by-nick nick))))
+    (dolist (session (alexandria:hash-table-values *sessions*))
+      (when (member nick (session-monitors session) :test #'string=)
+        (if online-p
+            (send-raw session
+                      (format nil ":~a!~a@~a ONLINE ~a"
+                              (session-nick online-session)
+                              (session-user online-session)
+                              (session-host online-session)
+                              nick))
+            (send-raw session
+                      (format nil ":~a OFFLINE ~a"
+                              (config-name *config*) nick)))))))

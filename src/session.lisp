@@ -26,7 +26,8 @@
   (away-message nil :type (or null string))
   (account nil :type (or null string))    ; account name for account-tag
   (sasl-state nil :type symbol)           ; nil, :started, :authenticated
-  (sasl-buffer "" :type string))          ; partial SASL data
+  (sasl-buffer "" :type string)          ; partial SASL data
+  (monitors '() :type list))              ; MONITOR watch list
 
 (defun next-uid ()
   "Generate the next session UID under the UID lock."

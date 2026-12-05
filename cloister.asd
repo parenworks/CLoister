@@ -18,6 +18,7 @@ server-time, batch, echo-message, and draft/multiline."
                "ironclad"
                "cl-base64"
                "cl+ssl"
+               "organon"
                "local-time")
   :serial t
   :components

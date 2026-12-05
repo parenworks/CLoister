@@ -42,7 +42,9 @@ lines.  EOF, errors and closed streams trigger cleanup."
          session
          (format nil ":~a QUIT :Connection closed"
                  (session-prefix session)))
-        (remove-session session)))
+        (let ((nick (session-nick session)))
+          (remove-session session)
+          (when nick (notify-monitors nick nil)))))
     (handler-case
         (close (session-stream session) :abort t)
       (error () nil))
@@ -106,6 +108,8 @@ When TLS-CERT and TLS-KEY are provided, wrap the listener in TLS."
       (setf *tls-key* tls-key))
     (setf *accept-thread*
           (bt:make-thread #'accept-loop :name "cloister-accept"))
+    ;; Load persisted channel state
+    (load-channel-state)
     (format *error-output* "~&[cloister] Listening on ~a:~a~%"
             listen-host listen-port)
     (force-output *error-output*)))
@@ -127,6 +131,8 @@ When TLS-CERT and TLS-KEY are provided, wrap the listener in TLS."
       (clear-registry)))
   (dolist (thread (prog1 *connection-threads* (setf *connection-threads* '())))
     (ignore-errors (bt:destroy-thread thread)))
+  ;; Save channel state on shutdown
+  (save-channel-state)
   (format *error-output* "~&[cloister] Stopped~%")
   (force-output *error-output*)
   t)

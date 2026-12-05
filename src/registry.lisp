@@ -109,3 +109,61 @@ personal network.")
   (clrhash *sessions*)
   (clrhash *nicks*)
   (clrhash *channels*))
+
+
+;;; --- Channel persistence (via organon) ---
+
+(defparameter *persistence-file* nil
+  "Path to persist channel state. When nil, persistence is disabled.")
+
+(defun save-channel-state ()
+  "Write all channel state to *persistence-file* as org format."
+  (when *persistence-file*
+    (let ((channels '()))
+      (maphash (lambda (key channel)
+                 (declare (ignore key))
+                 (push channel channels))
+               *channels*)
+      (with-open-file (out *persistence-file*
+                           :direction :output
+                           :if-exists :supersede)
+        (dolist (channel channels)
+          (format out "* ~a~%" (channel-name channel))
+          (format out ":PROPERTIES:~%")
+          (format out ":TOPIC: ~a~%" (or (channel-topic channel) ""))
+          (format out ":KEY: ~a~%" (or (channel-key channel) ""))
+          (format out ":LIMIT: ~a~%" (or (channel-limit channel) ""))
+          (format out ":BANS: ~{~a~^,~}~%" (channel-bans channel))
+          (format out ":END:~%~%"))))))
+
+(defun load-channel-state ()
+  "Read channel state from *persistence-file*."
+  (when (and *persistence-file* (probe-file *persistence-file*))
+    (let ((doc (organon:parse-org
+                (with-open-file (in *persistence-file*)
+                  (let ((content (make-string (file-length in))))
+                    (read-sequence content in)
+                    content)))))
+      (dolist (hl (organon:find-headlines doc))
+        (let* ((name (organon:headline-title hl))
+               (drawer (organon:headline-properties hl)))
+          (when (and (valid-channel-name-p name) drawer)
+            (let ((channel (get-or-create-channel name)))
+              (let ((topic (cdr (assoc "TOPIC" (organon:property-drawer-properties drawer)
+                                        :test #'string=)))
+                    (key (cdr (assoc "KEY" (organon:property-drawer-properties drawer)
+                                     :test #'string=)))
+                    (limit (cdr (assoc "LIMIT" (organon:property-drawer-properties drawer)
+                                       :test #'string=)))
+                    (bans (cdr (assoc "BANS" (organon:property-drawer-properties drawer)
+                                      :test #'string=))))
+                (when (and topic (plusp (length topic)))
+                  (setf (channel-topic channel) topic))
+                (when (and key (plusp (length key)))
+                  (setf (channel-key channel) key))
+                (when limit
+                  (let ((n (parse-integer limit :junk-allowed t)))
+                    (when n (setf (channel-limit channel) n))))
+                (when (and bans (plusp (length bans)))
+                  (setf (channel-bans channel)
+                        (split-sequence:split-sequence #\, bans)))))))))))
