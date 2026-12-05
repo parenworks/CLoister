@@ -1,0 +1,51 @@
+#+TITLE: CLoister
+#+AUTHOR: Glenn Thompson
+#+OPTIONS: toc:2
+
+* CLoister
+
+A Common Lisp IRC server. Single-server by design — no server-to-server
+linking — with IRCv3 capabilities.
+
+CLoister completes the full-stack Common Lisp IRC ecosystem:
+
+| Piece       | Project                                                                   |
+|-------------+---------------------------------------------------------------------------|
+| IRC clients | [[https://github.com/parenworks/CLatter][CLatter]] (TUI) / [[https://github.com/parenworks/clatter.el][clatter.el]] (Emacs)                  |
+| Bouncer     | [[https://github.com/parenworks/CLoak][CLoak]]                                                |
+| Paste       | [[https://github.com/parenworks/crafterbin][CrafterBin]]                                           |
+| IRC server  | /CLoister/ (this project)                                                 |
+
+** Current capabilities (Phase 1)
+
+- RFC 1459 core: registration (PASS/NICK/USER), JOIN/PART, PRIVMSG/NOTICE,
+  TOPIC, MODE (basic), WHO, PING, QUIT
+- IRCv3: CAP LS 302 negotiation, message-tags, server-time (msgid + time
+  stamped per delivery), batch, echo-message
+- Per-session UIDs, ASCII casemapping, channel registry with membership
+
+** Planned
+
+- draft/multiline (batch send/receive/relay)
+- chathistory (per-channel ring buffers)
+- SASL (PLAIN + SCRAM-SHA-256)
+- Fluxion web admin (matching CLoak)
+
+** Build
+
+#+BEGIN_SRC bash
+make build
+./cloister --host 127.0.0.1 --port 6667
+#+END_SRC
+
+Connect with clatter.el: =M-x clatter-connect= to =127.0.0.1:6667=.
+
+** Test
+
+#+BEGIN_SRC bash
+make test
+#+END_SRC
+
+** License
+
+MIT

@@ -1,0 +1,228 @@
+;;;; commands.lisp - Command dispatch for CLoister
+
+(in-package #:cloister)
+
+(defun handle-line (session raw-line)
+  "Parse RAW-LINE and dispatch on SESSION. Called with the state lock held."
+  (let* ((trimmed (string-right-trim '(#\Return #\Newline #\Space) raw-line)))
+    (when (plusp (length trimmed))
+      (let ((msg (parse-message trimmed)))
+        (when (plusp (length (irc-message-command msg)))
+          (dispatch session msg))))))
+
+(defun dispatch (session msg)
+  "Route a parsed message for SESSION."
+  (let ((command (irc-message-command msg))
+        (params (irc-message-params msg)))
+    (cond
+      ;; --- Registration commands ---
+      ((string= command "PASS") nil)             ; accepted, not enforced yet
+      ((string= command "NICK") (cmd-nick session (first params)))
+      ((string= command "USER") (cmd-user session (first params) (fourth params)))
+      ((string= command "CAP") (cmd-cap session params))
+      ((string= command "PING")
+       (send-server session "PONG ~a :~a" (config-name *config*)
+                    (or (first params) (config-name *config*))))
+      ;; --- Post-registration commands ---
+      ((not (session-registered-p session))
+       (when (not (member command '("QUIT") :test #'string=))
+         (send-numeric session "451" "You have not registered")))
+      ((string= command "JOIN") (cmd-join session (first params)))
+      ((string= command "PART") (cmd-part session (first params) (second params)))
+      ((string= command "PRIVMSG") (cmd-message session "PRIVMSG" (first params) (second params)))
+      ((string= command "NOTICE") (cmd-message session "NOTICE" (first params) (second params)))
+      ((string= command "TOPIC") (cmd-topic session (first params) (second params)))
+      ((string= command "MODE") (cmd-mode session (first params)))
+      ((string= command "WHO") (cmd-who session (first params)))
+      ((string= command "QUIT") (cmd-quit session (second params)))
+      ((string= command "NICK"))                  ; handled above
+      (t (send-numeric session "421" command "Unknown command")))))
+
+;;; --- Registration ---
+
+(defun cmd-nick (session nick)
+  (cond
+    ((or (null nick) (zerop (length nick)))
+     (send-numeric session "431" "No nickname given"))
+    ((not (valid-nick-p nick))
+     (send-numeric session "432" nick "Erroneous nickname"))
+    ((and (nick-in-use-p nick)
+          (not (string= (session-uid (find-session-by-nick nick))
+                        (session-uid session))))
+     (send-numeric session "433" nick "Nickname is already in use"))
+    (t
+     (let ((old-nick (session-nick session)))
+       (when old-nick (unregister-nick old-nick))
+       (setf (session-nick session) nick)
+       (register-nick session nick)
+       (when (session-registered-p session)
+         (broadcast-to-channels
+          session
+          (format nil ":~a NICK :~a" (session-prefix session) nick)))
+       (try-complete-registration session)))))
+
+(defun cmd-user (session username realname)
+  (declare (ignore realname))
+  (setf (session-user session) (or username "user"))
+  (try-complete-registration session))
+
+(defun cmd-cap (session params)
+  (let ((subcmd (first params)))
+    (cond
+      ((string-equal subcmd "LS") (cap-ls session (second params)))
+      ((string-equal subcmd "REQ") (cap-req session (second params)))
+      ((string-equal subcmd "LIST") (cap-list session))
+      ((string-equal subcmd "END") (cap-end session))
+      (t (send-numeric session "410" (or subcmd "?") "Invalid CAP command")))))
+
+(defun try-complete-registration (session)
+  "Send the welcome burst once NICK and USER have both arrived and CAP
+negotiation has ended."
+  (when (and (session-nick session)
+             (session-user session)
+             (not (session-cap-negotiating-p session))
+             (not (session-registered-p session)))
+    (setf (session-registered-p session) t)
+    (send-numeric session "001"
+                  (format nil "Welcome to the ~a Network, ~a"
+                          (config-network *config*) (session-nick session)))
+    (send-numeric session "002"
+                  (format nil "Your host is ~a, running version 0.1.0"
+                          (config-name *config*)))
+    (send-numeric session "003" "This server was created just now")
+    (send-numeric session "004"
+                  (format nil "~a 0.1.0 i o it" (config-name *config*)))
+    (send-numeric session "005" "CASEMAPPING=ascii" "CHANTYPES=#&"
+                  "PREFIX=(ov)@+" "are supported by this server")
+    ;; MOTD
+    (send-numeric session "375" "- Message of the day -")
+    (dolist (line (config-motd *config*))
+      (send-numeric session "372" (format nil "- ~a" line)))
+    (send-numeric session "376" "End of /MOTD command")))
+
+;;; --- Channel commands ---
+
+(defun cmd-join (session channel-param)
+  (let ((names (remove "" (split-sequence:split-sequence #\, (or channel-param ""))
+                      :test #'string=)))
+    (dolist (name names)
+      (cond
+        ((not (valid-channel-name-p name))
+         (send-numeric session "403" name "No such channel"))
+        (t
+         (let* ((channel (get-or-create-channel name))
+                (key (irc-downcase name)))
+           (declare (ignore key))
+           (unless (member (session-uid session) (channel-members channel)
+                           :test #'string=)
+             (push (session-uid session) (channel-members channel))
+             (push name (session-channels session))
+             ;; Broadcast the JOIN to all members including the joiner
+             (dolist (member (channel-members-sessions channel))
+               (send-raw member
+                         (format nil ":~a JOIN ~a"
+                                 (session-prefix session) name)))
+             ;; Topic if set
+             (when (channel-topic channel)
+               (send-numeric session "332" name (channel-topic channel)))
+             ;; NAMES reply
+             (send-numeric session "353" "=" name
+                           (format nil "~{~a~^ ~}"
+                                   (mapcar #'session-nick
+                                           (channel-members-sessions channel))))
+             (send-numeric session "366" name "End of /NAMES list"))))))))
+
+(defun cmd-part (session channel-param &optional reason)
+  (dolist (name (split-sequence:split-sequence #\, (or channel-param "")))
+    (let* ((key (irc-downcase name))
+           (channel (gethash key *channels*)))
+      (cond
+        ((null channel)
+         (send-numeric session "403" name "No such channel"))
+        ((not (member (session-uid session) (channel-members channel)
+                      :test #'string=))
+         (send-numeric session "442" name "You're not on that channel"))
+        (t
+         (setf (channel-members channel)
+               (remove (session-uid session) (channel-members channel)
+                       :test #'string=))
+         (setf (session-channels session)
+               (remove name (session-channels session) :test #'string=))
+         (dolist (member (channel-members-sessions channel))
+           (send-raw member
+                     (format nil ":~a PART ~a~@[ :~a~]"
+                             (session-prefix session) name reason)))
+         (unless (channel-members channel)
+           (remhash key *channels*)))))))
+
+(defun cmd-message (session command target text)
+  (cond
+    ((or (null target) (null text) (zerop (length text)))
+     (send-numeric session "412" "No text to send"))
+    ((valid-channel-name-p target)
+     (let ((channel (gethash (irc-downcase target) *channels*)))
+       (if (and channel (member (session-uid session) (channel-members channel)
+                                :test #'string=))
+           (deliver-to-channel
+            channel session
+            (format nil ":~a ~a ~a :~a"
+                    (session-prefix session) command target text))
+           (send-numeric session "404" target "Cannot send to channel"))))
+    (t
+     (let ((target-session (find-session-by-nick target)))
+       (if target-session
+           (deliver-to-session
+            target-session
+            (format nil ":~a ~a ~a :~a"
+                    (session-prefix session) command
+                    (session-nick target-session) text)
+            (stamp-tags))
+           (send-numeric session "401" target "No such nick/channel"))))))
+
+(defun cmd-topic (session channel-name &optional topic)
+  (let ((channel (gethash (irc-downcase (or channel-name "")) *channels*)))
+    (cond
+      ((null channel)
+       (send-numeric session "403" (or channel-name "*") "No such channel"))
+      (topic
+       (setf (channel-topic channel) topic)
+       (dolist (member (channel-members-sessions channel))
+         (send-raw member
+                   (format nil ":~a TOPIC ~a :~a"
+                           (session-prefix session) channel-name topic))))
+      (t
+       (if (channel-topic channel)
+           (send-numeric session "332" channel-name (channel-topic channel))
+           (send-numeric session "331" channel-name "No topic is set"))))))
+
+(defun cmd-mode (session target)
+  (cond
+    ((and target (valid-channel-name-p target))
+     (send-numeric session "324" target "+nt"))
+    (t
+     (send-numeric session "221" "+"))))
+
+(defun cmd-who (session target)
+  (let ((channel (and target (gethash (irc-downcase target) *channels*))))
+    (if channel
+        (progn
+          (dolist (member (channel-members-sessions channel))
+            (send-numeric session "352" target
+                          (session-user member) (session-host member)
+                          (config-name *config*) (session-nick member)
+                          "H" "0 " (session-realname member)))
+          (send-numeric session "315" target "End of WHO list"))
+        (send-numeric session "315" (or target "*") "End of WHO list"))))
+
+(defun cmd-quit (session &optional reason)
+  "Broadcast QUIT to the session's channels and remove it.
+The listener reaps the socket when its read loop sees the closed stream."
+  (broadcast-to-channels
+   session
+   (format nil ":~a QUIT :~a" (session-prefix session)
+           (or reason "Client quit")))
+  (remove-session session)
+  (handler-case
+      (progn (force-output (session-stream session))
+             (close (session-stream session) :abort t))
+    (error () nil)))

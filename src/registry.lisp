@@ -1,0 +1,104 @@
+;;;; registry.lisp - Global state: sessions, nicks and channels
+
+(in-package #:cloister)
+
+(defvar *state-lock* (bt:make-lock "cloister-state")
+  "Global lock serializing all registry access. Thread-per-connection
+with one state lock: correctness first, and plenty fast for a
+personal network.")
+
+(defvar *sessions* (make-hash-table :test #'equal)
+  "UID -> session map.")
+
+(defvar *nicks* (make-hash-table :test #'equal)
+  "Case-folded nick -> UID map.")
+
+(defvar *channels* (make-hash-table :test #'equal)
+  "Case-folded channel name -> channel struct map.")
+
+(defstruct channel
+  "A channel and its membership."
+  name                                 ; display name (as first joined)
+  topic
+  (members '() :type list))            ; list of UIDs
+
+(defun irc-downcase (string)
+  "ASCII casemapping fold for nick/channel comparison."
+  (map 'string (lambda (c)
+                 (if (char<= #\A c #\Z) (code-char (+ 32 (char-code c))) c))
+       string))
+
+(defun valid-nick-p (nick)
+  "Minimal RFC 1459 nick validation: 1-30 chars, letter/special first."
+  (and (<= 1 (length nick) 30)
+       (let ((first (char nick 0)))
+         (or (char<= #\a first #\z) (char<= #\A first #\Z)
+             (find first "[]\\`_^{|}")))
+       (every (lambda (c)
+                (or (char<= #\a c #\z) (char<= #\A c #\Z)
+                    (char<= #\0 c #\9) (find c "-_[]\\`^{|}")))
+              nick)))
+
+(defun valid-channel-name-p (name)
+  "A channel starts with # or & and has no spaces or commas."
+  (and (plusp (length name))
+       (member (char name 0) '(#\# #\&))
+       (not (find #\Space name))
+       (not (find #\, name))
+       (<= (length name) 50)))
+
+(defun find-session-by-nick (nick)
+  "Look up the session for NICK, or NIL."
+  (let ((uid (gethash (irc-downcase nick) *nicks*)))
+    (and uid (gethash uid *sessions*))))
+
+(defun nick-in-use-p (nick)
+  "Return T when NICK is taken by a connected session."
+  (and (gethash (irc-downcase nick) *nicks*) t))
+
+(defun register-nick (session nick)
+  "Record SESSION's nick in the nick table. Caller holds the state lock."
+  (setf (gethash (irc-downcase nick) *nicks*) (session-uid session)))
+
+(defun unregister-nick (nick)
+  "Remove NICK from the nick table. Caller holds the state lock."
+  (remhash (irc-downcase nick) *nicks*))
+
+(defun add-session (session)
+  "Add SESSION to the registry. Caller holds the state lock."
+  (setf (gethash (session-uid session) *sessions*) session))
+
+(defun remove-session (session)
+  "Remove SESSION and all its registrations. Caller holds the state lock."
+  (remhash (session-uid session) *sessions*)
+  (when (session-nick session)
+    ;; Only clear the nick mapping if we still own it (renames).
+    (let ((uid (gethash (irc-downcase (session-nick session)) *nicks*)))
+      (when (string= uid (session-uid session))
+        (unregister-nick (session-nick session)))))
+  (dolist (channel-name (session-channels session))
+    (let ((channel (gethash (irc-downcase channel-name) *channels*)))
+      (when channel
+        (setf (channel-members channel)
+              (remove (session-uid session) (channel-members channel)
+                      :test #'string=))
+        (unless (channel-members channel)
+          (remhash (irc-downcase channel-name) *channels*))))))
+
+(defun get-or-create-channel (name)
+  "Return the channel for NAME, creating it when new."
+  (or (gethash (irc-downcase name) *channels*)
+      (let ((channel (make-channel :name name :topic nil :members '())))
+        (setf (gethash (irc-downcase name) *channels*) channel)
+        channel)))
+
+(defun channel-members-sessions (channel)
+  "Return the member session objects for CHANNEL."
+  (remove nil (mapcar (lambda (uid) (gethash uid *sessions*))
+                      (channel-members channel))))
+
+(defun clear-registry ()
+  "Reset all registry state (tests)."
+  (clrhash *sessions*)
+  (clrhash *nicks*)
+  (clrhash *channels*))
