@@ -159,10 +159,13 @@ negotiation has ended, provided it has logged in if it must."
   (dolist (line (config-motd *config*))
     (send-numeric session "372" (format nil "- ~a" line)))
   (send-numeric session "376" "End of /MOTD command")
+  (log-event "~a connected from ~a" (session-nick session) (session-host session))
   (notify-monitors (session-nick session)))
 
 (defun disconnect (session reason)
   "Say goodbye for SESSION and forget it. Caller holds the state lock."
+  (when (session-registered-p session)
+    (log-event "~a left: ~a" (session-nick session) reason))
   (broadcast-to-peers session (format nil ":~a QUIT :~a" (session-prefix session) reason))
   (remove-session session)
   (when (session-registered-p session)
@@ -193,40 +196,25 @@ negotiation has ended, provided it has logged in if it must."
   "Let an administrator disconnect NICK."
   (when (check-admin session)
     (let ((target (and nick (find-session-by-nick nick))))
-      (cond
-        ((null target) (send-numeric session "401" (or nick "*") "No such nick/channel"))
-        (t (log-event "~a killed ~a: ~a" (session-account session)
-                      (session-prefix target) (or reason "no reason given"))
-           (expel target (format nil "Killed by ~a~@[: ~a~]" (session-nick session) reason)))))))
+      (if target
+          (kill-session target (session-nick session) reason)
+          (send-numeric session "401" (or nick "*") "No such nick/channel")))))
 
 (defun cmd-kline (session mask &optional reason)
   "Let an administrator ban addresses matching MASK, or list the bans."
   (when (check-admin session)
-    (setf mask (address-mask mask))
-    (cond
-      ((null mask)
-       (server-notice session "Banned addresses: ~:[none~;~:*~{~a~^, ~}~]" *server-bans*))
-      ((mask-match-p mask (session-host session))
-       (server-notice session "~a would ban you too, so it was not added" mask))
-      (t (pushnew mask *server-bans* :test #'string=)
-         (save-server-bans)
-         (log-event "~a banned ~a: ~a" (session-account session) mask
-                    (or reason "no reason given"))
-         (server-notice session "Banned ~a" mask)
-         (dolist (target (alexandria:hash-table-values *sessions*))
-           (when (mask-match-p mask (session-host target))
-             (expel target (format nil "Banned~@[: ~a~]" reason))))))))
+    (let ((mask (address-mask mask)))
+      (if mask
+          (server-notice session "~a" (or (ban-address mask (session-nick session) reason)
+                                          (format nil "Banned ~a" mask)))
+          (server-notice session "Banned addresses: ~:[none~;~:*~{~a~^, ~}~]"
+                         *server-bans*)))))
 
 (defun cmd-unkline (session mask)
   (when (check-admin session)
-    (setf mask (address-mask mask))
-    (cond
-      ((member mask *server-bans* :test #'equal)
-       (setf *server-bans* (remove mask *server-bans* :test #'string=))
-       (save-server-bans)
-       (log-event "~a unbanned ~a" (session-account session) mask)
-       (server-notice session "Unbanned ~a" mask))
-      (t (server-notice session "~a is not banned" (or mask "*"))))))
+    (let ((mask (address-mask mask)))
+      (server-notice session "~a" (or (unban-address mask (session-nick session))
+                                      (format nil "Unbanned ~a" mask))))))
 
 ;;; --- Channel commands ---
 

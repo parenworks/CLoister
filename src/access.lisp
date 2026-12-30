@@ -118,10 +118,11 @@ Caller holds the state lock and calls DEPART later if so."
   (setf (visitor-failures (find-visitor address))
         (cons (get-universal-time) (recent-failures address))))
 
+(defun admin-name-p (account)
+  (and (member account *admins* :test #'nick=) t))
+
 (defun admin-p (session)
-  (and (session-account session)
-       (member (session-account session) *admins* :test #'nick=)
-       t))
+  (and (session-account session) (admin-name-p (session-account session))))
 
 ;;; --- Server bans ---
 
@@ -130,7 +131,19 @@ Caller holds the state lock and calls DEPART later if so."
         *server-bans* (when (probe-file path)
                         (remove "" (uiop:read-file-lines path) :test #'string=))))
 
-(defun save-server-bans ()
+(defun replace-file (path lines)
+  "Write LINES to PATH, private to this user, so that a crash or a full
+disk leaves the old file whole."
+  (let* ((path (namestring (or (probe-file path) path)))
+         (new (concatenate 'string path ".new")))
+    (with-open-file (out new :direction :output :if-exists :supersede
+                             :external-format :utf-8)
+      (sb-posix:chmod new #o600)
+      (format out "~{~a~%~}" lines))
+    (sb-posix:rename new path)))
+
+(defun update-server-bans (masks)
+  "Save MASKS, then put them into effect. Caller holds the state lock."
   (when *server-bans-file*
-    (with-open-file (out *server-bans-file* :direction :output :if-exists :supersede)
-      (format out "~{~a~%~}" *server-bans*))))
+    (replace-file *server-bans-file* masks))
+  (setf *server-bans* masks))

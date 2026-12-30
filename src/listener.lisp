@@ -5,6 +5,9 @@
 (defvar *server-socket* nil
   "The passive listen socket.")
 
+(defvar *listening* nil
+  "A plist describing the listener while the server runs.")
+
 (defvar *accept-thread* nil
   "The accept loop thread.")
 
@@ -164,6 +167,8 @@ When TLS-CERT and TLS-KEY are provided, wrap the listener in TLS."
           (let ((interval *watchdog-interval*))
             (bt:make-thread (lambda () (watchdog-loop interval))
                             :name "cloister-watchdog")))
+    (setf *listening* (list :host listen-host :port listen-port
+                            :tls-p (and tls-cert t) :since (get-universal-time)))
     (log-event "Listening on ~a:~a~:[~; with TLS~]" listen-host listen-port tls-cert)
     (unless (or tls-cert (alexandria:starts-with-subseq "127." listen-host)
                 (string= listen-host "localhost"))
@@ -177,6 +182,7 @@ When TLS-CERT and TLS-KEY are provided, wrap the listener in TLS."
 
 (defun stop ()
   "Stop the server: close the listener and disconnect every client."
+  (setf *listening* nil)
   (let ((socket (shiftf *server-socket* nil)))
     (when socket (ignore-errors (close socket))))
   (dolist (thread (list (shiftf *accept-thread* nil) (shiftf *watchdog-thread* nil)))

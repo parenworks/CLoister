@@ -54,7 +54,6 @@ All Common Lisp (or Emacs Lisp for clatter.el), all
 
 - SASL SCRAM-SHA-256
 - labeled-response
-- Fluxion web admin (matching CLoak)
 
 ** Build
 
@@ -63,11 +62,16 @@ All Common Lisp (or Emacs Lisp for clatter.el), all
 #+BEGIN_SRC bash
 git clone https://github.com/fade/parsector.git
 git clone https://github.com/parenworks/organon.git
+git clone https://github.com/parenworks/Fluxion.git
 git clone https://github.com/parenworks/CLoister.git
 cd CLoister
 make build
 ./cloister --host 127.0.0.1 --port 6667
 #+END_SRC
+
+The finished program needs OpenSSL and =libfixposix-dev= wherever it runs.
+
+Fluxion is only needed for the admin panel. =make build WEB=0= leaves both out.
 
 Connect with clatter.el: =M-x clatter-connect= to =127.0.0.1:6667=.
 
@@ -82,6 +86,7 @@ Connect with clatter.el: =M-x clatter-connect= to =127.0.0.1:6667=.
 | =--require-login=         | Only let people with an account in                   |
 | =--admins NAMES=          | Administrator accounts, separated by commas          |
 | =--bans FILE=             | Keep banned addresses in FILE                        |
+| =--web-port PORT=         | Serve the admin panel on this port of 127.0.0.1      |
 | =--hash-user NAME=        | Read a password and print a line for the users file  |
 
 ** Opening it to the internet
@@ -95,10 +100,29 @@ read -rs PW; echo "$PW" | ./cloister --hash-user glenn >> users; unset PW
   --bans bans --state channels.org
 #+END_SRC
 
-Restart it to pick up new accounts or a renewed certificate.
+Accounts can be added, removed and given new passwords in the admin panel
+while it runs. Restart it to pick up a renewed certificate, or accounts
+added to the file by hand.
 
 Administrators can use =KILL nick reason=, =KLINE 203.0.113.* reason= to ban
 addresses, =KLINE= alone to list the bans, and =UNKLINE mask=.
+
+** Admin panel
+
+Add =--web-port 8077= to serve a web panel, built with [[https://github.com/parenworks/Fluxion][Fluxion]], for the
+accounts named by =--admins=. It shows who is connected, the channels and
+recent events, updating live, and can disconnect people, ban addresses and
+manage accounts. It never shows what people say.
+
+It only listens on 127.0.0.1. Reach it from another machine through SSH,
+then open http://127.0.0.1:8077:
+
+#+BEGIN_SRC bash
+ssh -N -L 8077:127.0.0.1:8077 server
+#+END_SRC
+
+The panel rewrites the =--users= and =--bans= files when they change, so stop
+CLoister before editing them by hand. Their directory must be writable.
 
 ** Test
 

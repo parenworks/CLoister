@@ -2,11 +2,18 @@
 
 (in-package #:cloister)
 
-(defun run (&rest start-args)
+(defun call-panel (function &rest args)
+  "Call FUNCTION in the admin panel, which is a separate system."
+  (apply (uiop:find-symbol* function '#:cloister.web) args))
+
+(defun run (web-port &rest start-args)
   "Start the server and wait forever. Exiting for any reason, including
 SIGTERM, stops it properly so channel state is saved."
   (push #'stop sb-ext:*exit-hooks*)
   (apply #'start start-args)
+  (when web-port
+    (push (lambda () (call-panel '#:stop-panel)) sb-ext:*exit-hooks*)
+    (call-panel '#:start-panel web-port))
   (format *error-output* "~&[cloister] Ready. Ctrl-C to stop.~%")
   (handler-case (loop (sleep 3600))
     (sb-sys:interactive-interrupt ()
@@ -22,6 +29,7 @@ SIGTERM, stops it properly so channel state is saved."
   --require-login    Only let people with an account in; needs --users
   --admins NAMES     Accounts, separated by commas, that may KILL and KLINE
   --bans FILE        Keep banned addresses in FILE
+  --web-port PORT    Serve the admin panel on PORT of 127.0.0.1; needs --admins
   --hash-user NAME   Read a password and print a line for --users
 ")
 
@@ -56,7 +64,13 @@ SIGTERM, stops it properly so channel state is saved."
             (dolist (name *admins*)
               (unless (gethash (irc-downcase name) *sasl-users*)
                 (error "--admins names ~a, who has no account" name)))
-            (run :host (option "--host")
+            (when (option "--web-port")
+              (unless (find-package '#:cloister.web)
+                (error "This program was built without the admin panel"))
+              (unless *admins*
+                (error "--web-port needs --admins, or nobody could sign in")))
+            (run (and (option "--web-port") (parse-integer (option "--web-port")))
+                 :host (option "--host")
                  :port (and (option "--port") (parse-integer (option "--port")))
                  :tls-cert (option "--tls-cert") :tls-key (option "--tls-key")))
         (error (e)

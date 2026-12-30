@@ -333,7 +333,7 @@ or left over for the next check."
                (drain carol)))))
 
 (test sasl-plain
-  (clrhash cloister::*sasl-users*)
+  (forget-accounts)
   (cloister:add-sasl-user "Alice" "s3cret:pass")
   (unwind-protect
        (with-fixture server-running ()
@@ -358,7 +358,7 @@ or left over for the next check."
              (is (saw " 001 " (exchange client "CAP END")))
              (is (saw " 330 alice alice Alice " (exchange client "WHOIS alice"))))
            (close client)))
-    (clrhash cloister::*sasl-users*))
+    (forget-accounts))
   (with-clients ((alice "alice"))
     (is (null (saw "sasl" (exchange alice "CAP LS 302"))))))
 
@@ -438,6 +438,9 @@ server's threads see them."
     (is (every (lambda (client) (null (read-line client nil nil))) clients))
     (mapc #'close clients)))
 
+(defun forget-accounts ()
+  (setf cloister::*sasl-users* (make-hash-table :test #'equal)))
+
 (defun closed-p (stream)
   "Read to the end of STREAM. True if the server closed it within 5 seconds."
   (loop with deadline = (+ (get-universal-time) 5)
@@ -450,10 +453,10 @@ server's threads see them."
                  (error () (return t))))))
 
 (defmacro with-account ((name password) &body body)
-  `(progn (clrhash cloister::*sasl-users*)
+  `(progn (forget-accounts)
           (cloister:add-sasl-user ,name ,password)
           (unwind-protect (progn ,@body)
-            (clrhash cloister::*sasl-users*))))
+            (forget-accounts))))
 
 (defun login (stream name password)
   "Log in with SASL PLAIN and return the replies."
@@ -535,7 +538,7 @@ server's threads see them."
                      (is (eq welcome (and (saw " 001 " lines) t))))
                    (close client)))))
     ;; Requiring logins with no accounts would lock everyone out.
-    (clrhash cloister::*sasl-users*)
+    (forget-accounts)
     (with-settings ((cloister::*login-required* t))
       (signals error (cloister:start :host "127.0.0.1" :port *test-port*)))))
 
@@ -576,7 +579,7 @@ server's threads see them."
             (exchange boss "KILL bob :enough")
             (is (saw "ERROR :Killed by boss: enough"
                      (loop for line = (read-line bob nil nil) while line collect line)))
-            (is (saw "would ban you too" (exchange boss "KLINE 127.*")))
+            (is (saw "would also ban boss" (exchange boss "KLINE 127.*")))
             (is (saw "Banned 10.1.*" (exchange boss "KLINE *!*@10.1.* :spam")))
             (is (cloister::server-banned-p "10.1.2.3"))
             (is (not (cloister::server-banned-p "10.2.1.3")))
@@ -618,3 +621,54 @@ server's threads see them."
     (with-clients ((alice "alice"))
       (is (saw " 405 " (exchange alice "JOIN #a,#b,#c")))
       (is (null (cloister::find-channel "#c"))))))
+
+(test accounts-change-without-a-restart
+  (uiop:with-temporary-file (:pathname path)
+    (with-open-file (out path :direction :output :if-exists :supersede)
+      (format out "# people~%~%not an account~%"))
+    (with-settings ((cloister::*accounts-file* nil))
+      (cloister::load-sasl-users path)
+      (unwind-protect
+           (with-fixture server-running ()
+             (is (null (cloister::create-account "Fade" "password1" "boss")))
+             (is (search "already" (cloister::create-account "fade" "password1" "boss")))
+             (is (search "at least" (cloister::create-account "short" "pw" "boss")))
+             (dolist (name '("" "a:b" "a b" "9lives" nil))
+               (is (search "Account names" (cloister::create-account name "password1" "boss"))))
+             (flet ((sign-in (password)
+                      (let ((client (connect-client *test-port*)))
+                        (client-send client (format nil "PASS fade:~a" password))
+                        (values client (client-read-until
+                                        (progn (client-send client "NICK fade")
+                                               (client-send client "USER f 0 * :f")
+                                               client)
+                                        (lambda (l) (or (search " 001 " l)
+                                                        (search " 904 " l))))))))
+               (multiple-value-bind (client reply) (sign-in "password1")
+                 (is (search " 001 " reply))
+                 (is (null (cloister::change-password "fade" "password2" "boss")))
+                 (is (closed-p client))
+                 (close client))
+               (multiple-value-bind (client reply) (sign-in "password1")
+                 (is (search " 904 " reply))
+                 (close client))
+               ;; What was saved is what a restart would load.
+               (cloister::load-sasl-users path)
+               (multiple-value-bind (client reply) (sign-in "password2")
+                 (is (search " 001 " reply))
+                 (is (search "your own" (cloister::remove-account "fade" "Fade")))
+                 (is (null (cloister::remove-account "fade" "boss")))
+                 (is (closed-p client))
+                 (close client)))
+             (is (null (uiop:read-file-lines path)))
+             (is (= #o600 (logand #o777 (sb-posix:stat-mode (sb-posix:stat path)))))
+             ;; If it can't be saved, nothing changes.
+             (setf cloister::*accounts-file* "/nonexistent/users")
+             (signals error (cloister::create-account "ghost" "password1" "boss"))
+             (is (null (cloister::find-account "ghost"))))
+        (forget-accounts)))))
+
+(test bans-that-would-backfire
+  (dolist (mask '("*" "127.*" "" "10.0.0.1 x" "host.example"))
+    (is (stringp (cloister::ban-problem mask))))
+  (is (null (cloister::ban-problem "203.0.113.*"))))

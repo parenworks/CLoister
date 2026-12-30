@@ -11,7 +11,8 @@ completes the parenworks Common Lisp IRC stack: CLatter/clatter.el (clients),
 CLoak (bouncer) and CrafterBin (paste service). Single-server by design -
 no server-to-server linking - with IRCv3 capabilities: message tags,
 server-time, batch, echo-message, and draft/multiline."
-  :depends-on ("iolib"
+  :depends-on ("sb-posix"
+               "iolib"
                "bordeaux-threads"
                "split-sequence"
                "alexandria"
@@ -39,9 +40,21 @@ server-time, batch, echo-message, and draft/multiline."
                  (:file "history")
                  (:file "multiline")
                  (:file "commands")
+                 (:file "admin")
                  (:file "listener")
                  (:file "main"))))
   :in-order-to ((test-op (test-op "cloister/test"))))
+
+(defsystem "cloister/web"
+  :description "Optional web admin panel, built with Fluxion"
+  :depends-on ("cloister" "alexandria" "babel" "spinneret" "quri"
+               "fluxion/client" "fluxion/hunchentoot")
+  :components ((:module "web"
+                :serial t
+                :components ((:file "package")
+                             (:file "chrome")
+                             (:file "views")
+                             (:file "panel")))))
 
 (defsystem "cloister/test"
   :depends-on ("cloister" "fiveam")
@@ -52,3 +65,7 @@ server-time, batch, echo-message, and draft/multiline."
                              (:file "test-integration"))))
   :perform (test-op (o s)
              (uiop:symbol-call :cloister-tests :run-cloister-tests)))
+
+(defsystem "cloister/web-test"
+  :depends-on ("cloister/web" "cloister/test")
+  :components ((:module "test" :components ((:file "test-panel")))))

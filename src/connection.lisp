@@ -27,13 +27,20 @@ Guarded by the state lock.")
 
 (defvar *log-lock* (bt:make-lock "cloister-log"))
 
+(defvar *recent-events* '()
+  "The last 100 log lines, newest first, each (TIME . TEXT).")
+
 (defun log-event (format-string &rest args)
   "Log one line, whichever thread calls. Clients supply some of the text,
 so line breaks are removed and it is kept short."
   (let ((text (substitute-if #\Space (lambda (c) (< (char-code c) 32))
                              (apply #'format nil format-string args))))
+    (setf text (subseq text 0 (min 300 (length text))))
     (bt:with-lock-held (*log-lock*)
-      (format *error-output* "[cloister] ~a~%" (subseq text 0 (min 300 (length text))))
+      (setf *recent-events* (cons (cons (get-universal-time) text)
+                                  (subseq *recent-events* 0
+                                          (min 99 (length *recent-events*)))))
+      (format *error-output* "[cloister] ~a~%" text)
       (force-output *error-output*))))
 
 (defvar *deferred* nil
