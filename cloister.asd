@@ -15,6 +15,7 @@ server-time, batch, echo-message, and draft/multiline."
                "bordeaux-threads"
                "split-sequence"
                "alexandria"
+               "babel"
                "ironclad"
                "cl-base64"
                "cl+ssl"
@@ -31,6 +32,10 @@ server-time, batch, echo-message, and draft/multiline."
                  (:file "registry")
                  (:file "caps")
                  (:file "routing")
+                 (:file "sasl")
+                 (:file "monitor")
+                 (:file "history")
+                 (:file "multiline")
                  (:file "commands")
                  (:file "listener")
                  (:file "main"))))

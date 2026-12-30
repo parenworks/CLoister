@@ -75,22 +75,42 @@ personal network.")
   "Add SESSION to the registry. Caller holds the state lock."
   (setf (gethash (session-uid session) *sessions*) session))
 
+(defun find-channel (name)
+  "Look up the channel NAME, or NIL."
+  (and name (gethash (irc-downcase name) *channels*)))
+
+(defun channel-member-p (channel session)
+  (and (member (session-uid session) (channel-members channel) :test #'string=) t))
+
+(defun channel-operator-p (channel session)
+  (and (member (session-uid session) (channel-operators channel) :test #'string=) t))
+
+(defun channel-voiced-p (channel session)
+  (and (member (session-uid session) (channel-voiced channel) :test #'string=) t))
+
+(defun leave-channel (session channel)
+  "Remove SESSION from CHANNEL, dropping the channel once it is empty.
+Caller holds the state lock."
+  (flet ((without (uids) (remove (session-uid session) uids :test #'string=)))
+    (setf (channel-members channel) (without (channel-members channel))
+          (channel-operators channel) (without (channel-operators channel))
+          (channel-voiced channel) (without (channel-voiced channel))))
+  (setf (session-channels session)
+        (remove (channel-name channel) (session-channels session) :test #'string=))
+  (unless (or (channel-members channel) (keep-empty-channel-p channel))
+    (remhash (irc-downcase (channel-name channel)) *channels*)))
+
 (defun remove-session (session)
   "Remove SESSION and all its registrations. Caller holds the state lock."
   (remhash (session-uid session) *sessions*)
-  (when (session-nick session)
-    ;; Only clear the nick mapping if we still own it (renames).
-    (let ((uid (gethash (irc-downcase (session-nick session)) *nicks*)))
-      (when (string= uid (session-uid session))
-        (unregister-nick (session-nick session)))))
+  ;; Only clear the nick mapping if we still own it (renames).
+  (when (and (session-nick session)
+             (equal (gethash (irc-downcase (session-nick session)) *nicks*)
+                    (session-uid session)))
+    (unregister-nick (session-nick session)))
   (dolist (channel-name (session-channels session))
-    (let ((channel (gethash (irc-downcase channel-name) *channels*)))
-      (when channel
-        (setf (channel-members channel)
-              (remove (session-uid session) (channel-members channel)
-                      :test #'string=))
-        (unless (channel-members channel)
-          (remhash (irc-downcase channel-name) *channels*))))))
+    (let ((channel (find-channel channel-name)))
+      (when channel (leave-channel session channel)))))
 
 (defun get-or-create-channel (name)
   "Return the channel for NAME, creating it when new."
@@ -116,6 +136,13 @@ personal network.")
 (defparameter *persistence-file* nil
   "Path to persist channel state. When nil, persistence is disabled.")
 
+(defun keep-empty-channel-p (channel)
+  "Empty channels are kept when they hold settings worth persisting."
+  (and *persistence-file*
+       (or (channel-topic channel) (channel-key channel)
+           (channel-limit channel) (channel-bans channel))
+       t))
+
 (defun save-channel-state ()
   "Write all channel state to *persistence-file* as org format."
   (when *persistence-file*
@@ -126,7 +153,8 @@ personal network.")
                *channels*)
       (with-open-file (out *persistence-file*
                            :direction :output
-                           :if-exists :supersede)
+                           :if-exists :supersede
+                           :external-format :utf-8)
         (dolist (channel channels)
           (format out "* ~a~%" (channel-name channel))
           (format out ":PROPERTIES:~%")
@@ -140,10 +168,7 @@ personal network.")
   "Read channel state from *persistence-file*."
   (when (and *persistence-file* (probe-file *persistence-file*))
     (let ((doc (organon:parse-org
-                (with-open-file (in *persistence-file*)
-                  (let ((content (make-string (file-length in))))
-                    (read-sequence content in)
-                    content)))))
+                (uiop:read-file-string *persistence-file* :external-format :utf-8))))
       (dolist (hl (organon:find-headlines doc))
         (let* ((name (organon:headline-title hl))
                (drawer (organon:headline-properties hl)))

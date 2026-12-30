@@ -24,4 +24,7 @@
   (:use #:cl #:cloister.protocol)
   (:export #:start
            #:stop
-           #:*config*))
+           #:main
+           #:*config*
+           #:*persistence-file*
+           #:add-sasl-user))

@@ -19,3 +19,9 @@
 
 (defvar *config* (make-instance 'cloister-config)
   "Active configuration instance.")
+
+(defparameter *multiline-max-bytes* 8192
+  "Largest draft/multiline message accepted, in bytes.")
+
+(defparameter *multiline-max-lines* 24
+  "Most lines accepted in one draft/multiline message.")

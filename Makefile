@@ -5,6 +5,8 @@ TARGET := cloister
 BUILD_SCRIPT := build.lisp
 PREFIX := /usr/local
 BINDIR := $(PREFIX)/bin
+QL := --eval '(load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))' \
+      --eval '(dolist (dir (list "./" "../organon/" "../parsector/")) (push (merge-pathnames dir (uiop:getcwd)) asdf:*central-registry*))'
 
 .PHONY: all build run test lint clean install help
 
@@ -19,12 +21,15 @@ run: build
 	./$(TARGET) --host 127.0.0.1 --port 6667
 
 test:
-	$(SBCL) --non-interactive \
-	  --eval '(progn (load (format nil "~a/quicklisp/setup.lisp" (sb-ext:posix-getenv "HOME"))) (push #p"$(CURDIR)/" asdf:*central-registry*) (ql:quickload :cloister/test) (uiop:symbol-call :cloister-tests :run-cloister-tests))'
+	$(SBCL) --non-interactive $(QL) \
+	  --eval '(ql:quickload :cloister/test :silent t)' \
+	  --eval '(uiop:quit (if (uiop:symbol-call :cloister-tests :run-cloister-tests) 0 1))'
 
+# Fails on any compiler warning or style-warning in cloister itself.
 lint:
-	$(SBCL) --non-interactive \
-	  --eval '(progn (load (format nil "~a/quicklisp/setup.lisp" (sb-ext:posix-getenv "HOME"))) (push #p"$(CURDIR)/" asdf:*central-registry*) (ql:quickload :cloister) (setq byte-compile-error-on-warn t) (dolist (f (directory "src/*.lisp")) (byte-compile-file f)))'
+	$(SBCL) --non-interactive $(QL) \
+	  --eval '(ql:quickload (asdf:system-depends-on (asdf:find-system :cloister)) :silent t)' \
+	  --eval '(handler-bind (((and warning (not sb-kernel:redefinition-warning)) (lambda (c) (format *error-output* "~&~a~%" c) (uiop:quit 1)))) (asdf:load-system :cloister :force (list :cloister)))'
 
 clean:
 	rm -f $(TARGET)
@@ -42,5 +47,5 @@ help:
 	@echo "  build    - Build standalone executable"
 	@echo "  run      - Build and run on port 6667"
 	@echo "  test     - Run FiveAM test suite"
-	@echo "  lint     - Byte-compile with warnings as errors"
+	@echo "  lint     - Compile with warnings as errors"
 	@echo "  clean    - Remove build artifacts"

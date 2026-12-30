@@ -8,9 +8,7 @@ write lock. Dead streams are ignored (the reader thread will reap them)."
   (when (and session (session-stream session))
     (bt:with-lock-held ((session-write-lock session))
       (handler-case
-          (let ((stream (session-stream session)))
-            (write-line line stream)
-            (force-output stream))
+          (write-client-line session line)
         (error () nil)))))
 
 (defun server-line (format-string &rest args)
@@ -22,12 +20,24 @@ write lock. Dead streams are ignored (the reader thread will reap them)."
   "Send a line from the server to SESSION."
   (send-raw session (apply #'server-line format-string args)))
 
+(defun format-params (params)
+  "Join PARAMS for the wire. The last is always sent as a trailing
+parameter, so it may be empty, contain spaces or start with a colon."
+  (format nil "~{~a ~}:~a" (butlast params) (car (last params))))
+
 (defun send-numeric (session code &rest params)
   "Send a numeric reply to SESSION. CODE like \"001\"."
   (send-raw session
-            (format nil ":~a ~a ~a~{ ~a~}"
+            (format nil ":~a ~a ~a ~a"
                     (config-name *config*) code
-                    (or (session-nick session) "*") params)))
+                    (or (session-nick session) "*") (format-params params))))
+
+(defun send-fail (session command code &rest params)
+  "Send an IRCv3 standard-replies FAIL."
+  (send-raw session (format nil "FAIL ~a ~a ~a" command code (format-params params))))
+
+(defun has-cap-p (session cap)
+  (and (member cap (session-caps session) :test #'string=) t))
 
 (defun new-msgid ()
   "Generate a fresh msgid tag value."
@@ -35,9 +45,11 @@ write lock. Dead streams are ignored (the reader thread will reap them)."
    (ironclad:byte-array-to-hex-string (ironclad:random-data 16))))
 
 (defun server-time-string ()
-  "Current time as an IRCv3 server-time tag value."
+  "Current UTC time as an IRCv3 server-time tag value. Fixed width, so
+these strings also sort chronologically."
   (local-time:format-timestring
    nil (local-time:now)
+   :timezone local-time:+utc-zone+
    :format '(:year "-" (:month 2) "-" (:day 2) "T"
              (:hour 2) ":" (:min 2) ":" (:sec 2) "." (:msec 3) "Z")))
 
@@ -50,53 +62,45 @@ the source SESSION has one, plus EXTRA."
         `(("account" . ,(session-account session))))
     ,@extra))
 
-(defun tags-prefix (tags)
-  "Render TAGS as an @-prefixed string, or empty when NIL."
-  (if tags
-      (format nil "@~a " (format-tags tags))
-      ""))
-
-(defun supports-tags-p (session)
-  "Session negotiated message-tags or server-time."
-  (intersection '("message-tags" "server-time")
-                (session-caps session) :test #'string=))
+(defun tags-for (session tags)
+  "Return the subset of TAGS that SESSION negotiated."
+  (remove-if-not
+   (lambda (tag)
+     (let ((name (car tag)))
+       (cond ((string= name "time")
+              (or (has-cap-p session "server-time") (has-cap-p session "message-tags")))
+             ((string= name "account") (has-cap-p session "account-tag"))
+             ((string= name "batch") (has-cap-p session "batch"))
+             (t (has-cap-p session "message-tags")))))
+   tags))
 
 (defun send-tagged (session line &optional tags)
-  "Send LINE to SESSION, prepending TAGS when the session negotiated
-message-tags. Tags are only useful to capable clients."
-  (send-raw session
-            (if (and tags (supports-tags-p session))
-                (concatenate 'string (tags-prefix tags) line)
-                line)))
+  "Send LINE to SESSION with those of TAGS it can understand."
+  (let ((tags (tags-for session tags)))
+    (send-raw session (if tags
+                          (format nil "@~a ~a" (format-tags tags) line)
+                          line))))
 
-(defun send-from (source-session line &optional tags)
-  "Send LINE sourced from SOURCE-SESSION's prefix, without tags
-handling - the caller composes delivery per recipient."
-  (declare (ignore tags))
-  line)
+(defun recipients (source target)
+  "Sessions that should receive a message from SOURCE to TARGET, a channel
+or session. SOURCE is included only when it negotiated echo-message."
+  (let ((others (remove source (if (channel-p target)
+                                   (channel-members-sessions target)
+                                   (list target)))))
+    (if (has-cap-p source "echo-message") (cons source others) others)))
 
-(defun deliver-to-channel (channel source line)
-  "Fan LINE out to every member of CHANNEL except SOURCE, stamping
-fresh msgid/time tags per recipient. SOURCE's own copy is delivered
-only when it negotiated echo-message. Messages are recorded to
-channel history for CHATHISTORY replay."
-  (record-channel-history channel source line)
-  (let ((tags (stamp-tags source)))
-    (dolist (member (channel-members-sessions channel))
-      (when (and member (session-stream member))
-        (when (or (not (string= (session-uid member) (session-uid source)))
-                  (member "echo-message" (session-caps member)
-                          :test #'string=))
-          (send-tagged member line tags))))))
+(defun peers (session)
+  "Every other session sharing a channel with SESSION, each once."
+  (let ((found '()))
+    (dolist (name (session-channels session) (remove session found))
+      (let ((channel (find-channel name)))
+        (when channel
+          (dolist (member (channel-members-sessions channel))
+            (pushnew member found)))))))
 
-(defun deliver-to-session (target line &optional tags)
-  "Send LINE to TARGET session with explicit optional TAGS."
-  (send-tagged target line tags))
-
-(defun broadcast-to-channels (session line)
-  "Send LINE to every member of every channel SESSION is in."
-  (dolist (channel-name (session-channels session))
-    (let ((channel (gethash (irc-downcase channel-name) *channels*)))
-      (when channel
-        (dolist (member (channel-members-sessions channel))
-          (send-raw member line))))))
+(defun broadcast-to-peers (session line &optional cap)
+  "Send LINE once to everyone sharing a channel with SESSION, limited to
+those who negotiated CAP when given."
+  (dolist (peer (peers session))
+    (when (or (null cap) (has-cap-p peer cap))
+      (send-raw peer line))))

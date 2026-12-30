@@ -3,25 +3,44 @@
 (in-package #:cloister)
 
 (defparameter *supported-caps*
-  '("account-notify" "account-tag" "away-notify" "batch"
-    "echo-message" "extended-join" "labeled-response"
-    "message-tags" "monitor" "multi-prefix" "sasl" "server-time")
+  '("account-tag" "away-notify" "batch" "draft/chathistory"
+    "draft/multiline" "echo-message" "extended-join"
+    "message-tags" "multi-prefix" "sasl" "server-time")
   "IRCv3 capabilities CLoister offers to clients.")
 
+(defun offered-caps ()
+  "Supported caps, without sasl when there are no accounts to log in to."
+  (if (sasl-enabled-p)
+      *supported-caps*
+      (remove "sasl" *supported-caps* :test #'string=)))
+
+(defun cap-value (name)
+  "The value advertised for NAME to CAP LS 302 clients, or NIL."
+  (cond ((string= name "sasl") "PLAIN")
+        ((string= name "draft/multiline")
+         (format nil "max-bytes=~d,max-lines=~d"
+                 *multiline-max-bytes* *multiline-max-lines*))))
+
 (defun cap-ls (session &optional version-param)
-  "Answer CAP LS. VERSION-PARAM (302) requests the multiline-capable
-form; with a small capability list a single line suffices."
-  (declare (ignore version-param))
-  (setf (session-cap-negotiating-p session) t)
-  (send-raw session
-            (format nil ":~a CAP * LS :~{~a~^ ~}"
-                    (config-name *config*) *supported-caps*)))
+  "Answer CAP LS, with values when VERSION-PARAM is 302 or later."
+  (unless (session-registered-p session)
+    (setf (session-cap-negotiating-p session) t))
+  (let ((values-p (>= (or (parse-integer (or version-param "0") :junk-allowed t) 0)
+                      302)))
+    (send-raw session
+              (format nil ":~a CAP ~a LS :~{~a~^ ~}"
+                      (config-name *config*) (or (session-nick session) "*")
+                      (mapcar (lambda (name)
+                                (format nil "~a~@[=~a~]" name
+                                        (and values-p (cap-value name))))
+                              (offered-caps))))))
 
 (defun cap-req (session req-str)
   "Answer CAP REQ: ACK when every requested cap is supported.
 A leading - on a capability name removes it from the session."
-  (setf (session-cap-negotiating-p session) t)
-  (let* ((raw (remove "" (split-sequence:split-sequence #\Space req-str)
+  (unless (session-registered-p session)
+    (setf (session-cap-negotiating-p session) t))
+  (let* ((raw (remove "" (split-sequence:split-sequence #\Space (or req-str ""))
                       :test #'string=))
          (removing (mapcar (lambda (c) (and (plusp (length c))
                                             (char= (char c 0) #\-)))
@@ -29,7 +48,7 @@ A leading - on a capability name removes it from the session."
          (names (mapcar (lambda (c) (string-left-trim "-" c)) raw)))
     (if (and raw
              (every (lambda (name)
-                      (member name *supported-caps* :test #'string=))
+                      (member name (offered-caps) :test #'string=))
                     names))
         (progn
           (mapc (lambda (name remove-p)
@@ -51,9 +70,9 @@ A leading - on a capability name removes it from the session."
   "Answer CAP LIST: the client's enabled caps."
   (send-raw session
             (format nil ":~a CAP * LIST :~{~a~^ ~}"
-                    (config-name *config*)
-                    (or (session-caps session) '("")))))
+                    (config-name *config*) (session-caps session))))
 
 (defun cap-end (session)
-  "Answer CAP END: negotiation closes."
-  (setf (session-cap-negotiating-p session) nil))
+  "Answer CAP END: negotiation closes, which may complete registration."
+  (setf (session-cap-negotiating-p session) nil)
+  (try-complete-registration session))

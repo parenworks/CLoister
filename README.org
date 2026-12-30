@@ -26,34 +26,57 @@ The complete stack:
 All Common Lisp (or Emacs Lisp for clatter.el), all
 [[https://github.com/parenworks][parenworks]].
 
-** Current capabilities (Phase 1)
+** Current capabilities
 
-- RFC 1459 core: registration (PASS/NICK/USER), JOIN/PART, PRIVMSG/NOTICE,
-  TOPIC, MODE (basic), WHO, PING, QUIT
-- IRCv3: CAP LS 302 negotiation, message-tags, server-time (msgid + time
-  stamped per delivery), batch, echo-message
-- Per-session UIDs, ASCII casemapping, channel registry with membership
+- RFC 1459 core: registration, JOIN/PART/NAMES, PRIVMSG/NOTICE, TOPIC, WHO,
+  WHOIS, AWAY, PING, QUIT
+- Channel modes: +o and +v (the first to join gets +o), +k key, +l limit and
+  +b ban masks. Channels are always +nt.
+- IRCv3: CAP LS 302, message-tags (client-only tags are relayed),
+  server-time, account-tag, batch, echo-message, multi-prefix,
+  extended-join, away-notify, MONITOR, draft/multiline and
+  draft/chathistory (the last 100 messages of each channel, in memory)
+- SASL PLAIN, offered when there are accounts to log in to
+- TLS
+- Channel topics and modes can be kept across restarts, in an org file
+- Flood control: 30 commands in 10 seconds
 
 ** Planned
 
-- draft/multiline (batch send/receive/relay)
-- chathistory (per-channel ring buffers)
-- SASL (PLAIN + SCRAM-SHA-256)
+- SASL SCRAM-SHA-256
+- labeled-response
 - Fluxion web admin (matching CLoak)
 
 ** Build
 
+[[https://github.com/parenworks/organon][organon]] and [[https://github.com/fade/parsector][parsector]] aren't in Quicklisp. Clone them next to CLoister:
+
 #+BEGIN_SRC bash
+git clone https://github.com/fade/parsector.git
+git clone https://github.com/parenworks/organon.git
+git clone https://github.com/parenworks/CLoister.git
+cd CLoister
 make build
 ./cloister --host 127.0.0.1 --port 6667
 #+END_SRC
 
 Connect with clatter.el: =M-x clatter-connect= to =127.0.0.1:6667=.
 
+** Options
+
+| Option                | Meaning                                              |
+|-----------------------+------------------------------------------------------|
+| =--host=, =--port=    | Listen address (127.0.0.1) and port (6667)           |
+| =--tls-cert=, =--tls-key= | PEM certificate chain and key. All clients use TLS. |
+| =--state FILE=        | Keep channel topics and modes in FILE                |
+| =--users FILE=        | SASL accounts, one =name:hash= per line              |
+| =--hash-user NAME=    | Read a password and print a line for the users file  |
+
 ** Test
 
 #+BEGIN_SRC bash
 make test
+make lint   # any compiler warning is an error
 #+END_SRC
 
 ** License
