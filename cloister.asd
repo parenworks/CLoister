@@ -29,6 +29,7 @@ server-time, batch, echo-message, and draft/multiline."
                  (:file "config")
                  (:file "protocol")
                  (:file "session")
+                 (:file "connection")
                  (:file "registry")
                  (:file "caps")
                  (:file "routing")

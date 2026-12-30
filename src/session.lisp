@@ -2,6 +2,10 @@
 
 (in-package #:cloister)
 
+(defvar *state-lock* (bt:make-lock "cloister-state")
+  "Global lock serializing all registry access. One lock is correct first,
+and plenty fast for a personal network. Never wait for a client with it.")
+
 (defvar *uid-counter* 0
   "Monotonic counter for session UIDs.")
 
@@ -13,7 +17,20 @@
   uid                                   ; string, e.g. "CL001"
   stream                                ; socket stream (octets when TLS)
   tls-fd                                ; file descriptor under TLS, else nil
-  (write-lock (bt:make-lock) :type bt:lock)
+  socket                                ; the accepted socket itself
+  (tls-lock (bt:make-lock))             ; guards the TLS stream
+  ;; Outgoing lines, guarded by QUEUE-LOCK
+  (queue-lock (bt:make-lock))
+  (queue-ready (bt:make-condition-variable))
+  (queue '() :type list)                ; newest first
+  (queued 0 :type integer)              ; characters not yet sent
+  (closing-since nil)                   ; when we began saying goodbye
+  ;; Liveness, as universal times
+  (drop-reason nil)                     ; why we cut the client off
+  (writing-since nil)
+  (connected-at (get-universal-time))
+  (last-heard (get-universal-time))
+  (pinged-for nil)                      ; the LAST-HEARD we last sent PING for
   host                                  ; remote address string
   nick                                  ; current nick or nil
   user                                  ; username or nil
@@ -35,9 +52,10 @@
   (bt:with-lock-held (*uid-lock*)
     (incf *uid-counter*)))
 
-(defun make-client-session (stream host &optional tls-fd)
-  "Create a new session for STREAM from HOST."
+(defun make-client-session (socket host &key (stream socket) tls-fd)
+  "Create a new session for SOCKET from HOST."
   (make-session :uid (format nil "CL~36,3,'0R" (next-uid))
+                :socket socket
                 :stream stream
                 :tls-fd tls-fd
                 :host host))
@@ -48,13 +66,17 @@
 (defun read-tls-line (session)
   "Read a line from a TLS SESSION, or NIL at the end.
 An OpenSSL connection must not be used by two threads at once, so it is
-only touched under the write lock, and only while input is ready. The
+only touched under the TLS lock, and only while input is ready. The
 wait for more input happens outside the lock."
   (let ((stream (session-stream session))
         (line (make-array 512 :element-type '(unsigned-byte 8)
                               :adjustable t :fill-pointer 0)))
     (loop
-      (bt:with-lock-held ((session-write-lock session))
+      (bt:with-lock-held ((session-tls-lock session))
+        ;; Once closing, reading would mistake our own shutdown for a
+        ;; broken connection and spoil the TLS goodbye.
+        (when (session-closing-since session)
+          (return nil))
         (loop while (listen stream)
               do (let ((octet (read-byte stream)))
                    (when (= octet 10)
@@ -71,13 +93,19 @@ wait for more input happens outside the lock."
       (read-tls-line session)
       (read-line (session-stream session) nil nil)))
 
-(defun write-client-line (session line)
-  "Write LINE to SESSION. The caller holds the write lock."
+(defun write-client-lines (session lines)
+  "Write LINES to SESSION, waiting until they are accepted. Only the
+session's writer thread does this."
   (let ((stream (session-stream session)))
-    (if (session-tls-fd session)
-        (write-sequence (octets (format nil "~a~c~c" line #\Return #\Newline)) stream)
-        (write-line line stream))
-    (force-output stream)))
+    (cond
+      ((session-tls-fd session)
+       (bt:with-lock-held ((session-tls-lock session))
+         (dolist (line lines)
+           (write-sequence (octets (format nil "~a~c~c" line #\Return #\Newline))
+                           stream))
+         (force-output stream)))
+      (t (dolist (line lines) (write-line line stream))
+         (force-output stream)))))
 
 (defun session-prefix (session)
   "Return the nick!user@host source prefix for SESSION."

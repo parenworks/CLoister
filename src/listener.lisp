@@ -11,6 +11,15 @@
 (defvar *connection-threads* '()
   "Active per-connection reader threads.")
 
+(defvar *watchdog-thread* nil
+  "The thread that notices unresponsive clients.")
+
+(defparameter *watchdog-interval* 5
+  "Seconds between checks for unresponsive clients.")
+
+(defparameter *handshake-timeout* 20
+  "Seconds a client has to complete a TLS handshake.")
+
 (defvar *ssl-context* nil
   "TLS context when the server runs with TLS.")
 
@@ -25,28 +34,40 @@
     (error (e)
       (log-error (format nil "handling ~s from ~a" line (session-prefix session)) e))))
 
-(defun connection-loop (session)
-  "Read lines from SESSION's stream and dispatch them.
-The socket's external format handles CRLF, so read-line yields clean
-lines.  EOF, errors and closed streams trigger cleanup."
-  (unwind-protect
-       (handler-case
-           (loop
-             (let ((line (read-client-line session)))
-               (unless line (return))
+(defun reader-loop (session)
+  "Read and dispatch SESSION's lines until its input ends."
+  (handler-case
+      (loop for line = (read-client-line session)
+            while line
+            do (setf (session-last-heard session) (get-universal-time))
                (when (plusp (length line))
                  (bt:with-lock-held (*state-lock*)
-                   ;; A dead session (QUIT) stops dispatching.
+                   ;; After QUIT the session is gone and the rest is ignored.
                    (when (gethash (session-uid session) *sessions*)
-                     (handle-line-safely session line))))))
-         (error () nil))
-    ;; Unless the session already said goodbye.
-    (bt:with-lock-held (*state-lock*)
-      (when (gethash (session-uid session) *sessions*)
-        (disconnect session "Connection closed")))
-    (handler-case
-        (close (session-stream session) :abort t)
-      (error () nil))))
+                     (handle-line-safely session line)))))
+    ;; The client vanished, or we hung up on it.
+    (error () nil)))
+
+(defun run-session (session)
+  "Serve SESSION: this thread reads, and another writes."
+  (bt:with-lock-held (*state-lock*)
+    (add-session session)
+    (push session *connections*))
+  (let ((writer (bt:make-thread (lambda () (writer-loop session))
+                                :name (format nil "~a writer" (session-uid session)))))
+    (unwind-protect (reader-loop session)
+      (bt:with-lock-held (*state-lock*)
+        (when (gethash (session-uid session) *sessions*)
+          (disconnect session (or (session-drop-reason session) "Connection closed"))))
+      ;; The stream is only safe to close once nothing else is using it.
+      ;; The watchdog frees the writer if the client won't take its goodbye.
+      (close-when-sent session)
+      (bt:join-thread writer)
+      (bt:with-lock-held (*state-lock*)
+        (setf *connections* (remove session *connections*)))
+      (unless (session-drop-reason session)
+        (ignore-errors (close (session-stream session))))
+      (ignore-errors (close (session-stream session) :abort t)))))
 
 (defun open-session (socket host)
   "Create the session for SOCKET, performing any TLS handshake.
@@ -54,23 +75,21 @@ Without TLS the accepted socket is itself the stream (gray, CRLF aware)."
   (if *ssl-context*
       (let ((fd (iolib:socket-os-fd socket)))
         (make-client-session
-         (cl+ssl:with-global-context (*ssl-context*)
-           (cl+ssl:make-ssl-server-stream fd))
-         host fd))
+         socket host :tls-fd fd
+         :stream (sb-sys:with-deadline (:seconds *handshake-timeout*)
+                   (cl+ssl:with-global-context (*ssl-context*)
+                     (cl+ssl:make-ssl-server-stream fd)))))
       (make-client-session socket host)))
 
 (defun serve-connection (socket host)
   "Run one client from handshake to goodbye, in its own thread so a slow
 handshake cannot hold up other clients."
   (unwind-protect
-       (let ((session nil))
-         (handler-case
-             (setf session (open-session socket host))
-           (error (e) (log-error (format nil "setting up a connection from ~a" host) e)))
-         (when session
-           (bt:with-lock-held (*state-lock*)
-             (add-session session))
-           (connection-loop session)))
+       (let ((session (handler-case (open-session socket host)
+                        ((or error sb-sys:deadline-timeout) (e)
+                          (log-error (format nil "setting up a connection from ~a" host) e)
+                          nil))))
+         (when session (run-session session)))
     (ignore-errors (close socket :abort t))
     (bt:with-lock-held (*state-lock*)
       (setf *connection-threads*
@@ -134,29 +153,37 @@ When TLS-CERT and TLS-KEY are provided, wrap the listener in TLS."
     (iolib:listen-on *server-socket* :backlog 10)
     (load-channel-state)
     (setf *accept-thread*
-          (bt:make-thread #'accept-loop :name "cloister-accept"))
+          (bt:make-thread #'accept-loop :name "cloister-accept")
+          *watchdog-thread*
+          (let ((interval *watchdog-interval*))
+            (bt:make-thread (lambda () (watchdog-loop interval))
+                            :name "cloister-watchdog")))
     (format *error-output* "~&[cloister] Listening on ~a:~a~%"
             listen-host listen-port)
     (force-output *error-output*)))
 
+(defun wait-for-connections (seconds)
+  "Give connection threads up to SECONDS to finish."
+  (loop repeat (* 20 seconds)
+        while (bt:with-lock-held (*state-lock*) *connection-threads*)
+        do (sleep 0.05)))
+
 (defun stop ()
   "Stop the server: close the listener and disconnect every client."
-  (when *server-socket*
-    (let ((socket (shiftf *server-socket* nil)))
-      (handler-case (close socket) (error () nil))))
-  (when *accept-thread*
-    (ignore-errors (bt:destroy-thread *accept-thread*))
-    (setf *accept-thread* nil))
+  (let ((socket (shiftf *server-socket* nil)))
+    (when socket (ignore-errors (close socket))))
+  (dolist (thread (list (shiftf *accept-thread* nil) (shiftf *watchdog-thread* nil)))
+    (when thread (ignore-errors (bt:destroy-thread thread))))
   (bt:with-lock-held (*state-lock*)
     (save-channel-state)
-    (let ((sessions (alexandria:hash-table-values *sessions*)))
-      (dolist (session sessions)
-        (handler-case
-            (close (session-stream session) :abort t)
-          (error () nil)))
-      (clear-registry)))
-  (dolist (thread (prog1 *connection-threads* (setf *connection-threads* '())))
-    (ignore-errors (bt:destroy-thread thread)))
+    (dolist (session *connections*)
+      (drop session "Server shutting down")))
+  (wait-for-connections 3)
+  (bt:with-lock-held (*state-lock*)
+    (dolist (thread (shiftf *connection-threads* '()))
+      (ignore-errors (bt:destroy-thread thread)))
+    (setf *connections* '())
+    (clear-registry))
   (format *error-output* "~&[cloister] Stopped~%")
   (force-output *error-output*)
   t)

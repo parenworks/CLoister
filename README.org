@@ -40,6 +40,9 @@ All Common Lisp (or Emacs Lisp for clatter.el), all
 - TLS
 - Channel topics and modes can be kept across restarts, in an org file
 - Flood control: 30 commands in 10 seconds
+- Each client has its own outgoing queue, so a slow or stuck client can't
+  hold up the others. Clients that stop reading, go silent or never finish
+  registering are dropped.
 
 ** Planned
 

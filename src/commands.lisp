@@ -155,12 +155,10 @@ negotiation has ended."
     (notify-monitors (session-nick session))))
 
 (defun cmd-quit (session &optional reason)
-  "Disconnect at the client's request. The reader thread ends when it
-sees the closed stream."
+  "Disconnect at the client's request."
   (disconnect session (format nil "Quit: ~a" (or reason "Client quit")))
   (send-raw session "ERROR :Closing connection")
-  (handler-case (close (session-stream session))
-    (error () nil)))
+  (close-when-sent session))
 
 ;;; --- Channel commands ---
 

@@ -2,11 +2,6 @@
 
 (in-package #:cloister)
 
-(defvar *state-lock* (bt:make-lock "cloister-state")
-  "Global lock serializing all registry access. Thread-per-connection
-with one state lock: correctness first, and plenty fast for a
-personal network.")
-
 (defvar *sessions* (make-hash-table :test #'equal)
   "UID -> session map.")
 

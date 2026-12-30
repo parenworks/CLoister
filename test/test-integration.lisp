@@ -383,3 +383,57 @@ or left over for the next check."
     (setf cloister::*flood-limit* 10)
     (dotimes (i 12) (client-send alice "PING x"))
     (is (client-read-until alice (lambda (l) (search "Flood limit exceeded" l))))))
+
+(defmacro with-settings (settings &body body)
+  "Run BODY with SETTINGS, each (VARIABLE VALUE), set globally so the
+server's threads see them."
+  (let ((saved (loop for (variable) in settings collect (gensym (string variable)))))
+    `(let ,(loop for (variable) in settings for old in saved collect `(,old ,variable))
+       (setf ,@(loop for (variable value) in settings append (list variable value)))
+       (unwind-protect (progn ,@body)
+         (setf ,@(loop for (variable) in settings for old in saved
+                       append (list variable old)))))))
+
+(test stalled-client-does-not-block-others
+  (with-settings ((cloister::*send-queue-limit* 20000))
+    (with-clients ((alice "alice") (stuck "stuck"))
+      (dolist (client (list alice stuck)) (exchange client "JOIN #x"))
+      (drain alice)
+      ;; STUCK stops reading here. ALICE must still get prompt answers.
+      (let ((text (make-string 400 :initial-element #\x))
+            (slowest 0) (dropped nil))
+        (loop repeat 200 until dropped
+              do (loop repeat 100 do (client-send alice (format nil "PRIVMSG #x :~a" text)))
+                 (setf cloister::*flood-limit* most-positive-fixnum)
+                 (let ((start (get-internal-real-time)))
+                   (setf dropped (saw "QUIT :Send queue exceeded" (drain alice))
+                         slowest (max slowest (- (get-internal-real-time) start)))))
+        (is (search ":stuck!" dropped))
+        (is (< slowest (* 2 internal-time-units-per-second)))))))
+
+(test silent-clients-are-dropped
+  (with-settings ((cloister::*watchdog-interval* 0.2)
+                  (cloister::*registration-timeout* 1)
+                  (cloister::*ping-interval* 1))
+    (with-clients ((alice "alice") (bob "bob"))
+      (dolist (client (list alice bob)) (exchange client "JOIN #x"))
+      (let ((nobody (connect-client *test-port*)))
+        ;; ALICE keeps talking, BOB answers nothing, NOBODY never registers.
+        (let ((quit (loop repeat 60
+                          for lines = (progn (sleep 0.1) (drain alice))
+                          thereis (saw "QUIT" lines))))
+          (is (equal ":bob!bob@127.0.0.1 QUIT :Ping timeout" quit)))
+        (is (saw "PING :CLoister" (loop for line = (read-line bob nil nil)
+                                        while line collect line)))
+        (is (null (read-line nobody nil nil)))
+        (close nobody)))))
+
+(test stopping-is-prompt
+  (let ((clients '()) (start nil))
+    (with-fixture server-running ()
+      (dotimes (i 5)
+        (push (register-client (connect-client *test-port*) (format nil "user~d" i)) clients))
+      (setf start (get-internal-real-time)))
+    (is (< (- (get-internal-real-time) start) (* 2 internal-time-units-per-second)))
+    (is (every (lambda (client) (null (read-line client nil nil))) clients))
+    (mapc #'close clients)))

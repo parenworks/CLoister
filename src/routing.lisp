@@ -2,15 +2,6 @@
 
 (in-package #:cloister)
 
-(defun send-raw (session line)
-  "Write LINE to SESSION's socket, CRLF-terminated, under the session's
-write lock. Dead streams are ignored (the reader thread will reap them)."
-  (when (and session (session-stream session))
-    (bt:with-lock-held ((session-write-lock session))
-      (handler-case
-          (write-client-line session line)
-        (error () nil)))))
-
 (defun server-line (format-string &rest args)
   "Build a line sourced from the server."
   (format nil ":~a ~a" (config-name *config*)
