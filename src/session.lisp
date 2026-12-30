@@ -15,7 +15,7 @@ and plenty fast for a personal network. Never wait for a client with it.")
 (defstruct session
   "A connected client, identified internally by UID."
   uid                                   ; string, e.g. "CL001"
-  stream                                ; socket stream (octets when TLS)
+  stream                                ; octet stream to the client
   tls-fd                                ; file descriptor under TLS, else nil
   socket                                ; the accepted socket itself
   (tls-lock (bt:make-lock))             ; guards the TLS stream
@@ -31,7 +31,7 @@ and plenty fast for a personal network. Never wait for a client with it.")
   (connected-at (get-universal-time))
   (last-heard (get-universal-time))
   (pinged-for nil)                      ; the LAST-HEARD we last sent PING for
-  host                                  ; remote address string
+  host                                  ; remote address
   nick                                  ; current nick or nil
   user                                  ; username or nil
   realname
@@ -43,6 +43,7 @@ and plenty fast for a personal network. Never wait for a client with it.")
   (away-p nil :type boolean)
   (away-message nil :type (or null string))
   (account nil :type (or null string))    ; account name for account-tag
+  (failed-logins 0 :type integer)
   (sasl-buffer nil :type (or null string)) ; SASL payload so far, or nil when idle
   (multiline nil :type list)              ; open draft/multiline batch (plist)
   (monitors '() :type list))              ; MONITOR watch list
@@ -63,14 +64,30 @@ and plenty fast for a personal network. Never wait for a client with it.")
 (defun octets (string)
   (babel:string-to-octets string :encoding :utf-8))
 
+(defparameter *max-line-octets* (+ 8191 512)
+  "Longest line accepted: IRCv3 tags plus an IRC message.")
+
+(define-condition line-too-long (error) ()
+  (:report "Line too long"))
+
+(defun make-line-buffer ()
+  (make-array 512 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+
+(defun add-octet (octet line)
+  "Add OCTET to LINE. Returns the decoded text when it completes the line."
+  (cond
+    ((= octet 10)
+     (string-right-trim '(#\Return)
+                        (babel:octets-to-string line :encoding :utf-8 :errorp nil)))
+    ((>= (length line) *max-line-octets*) (error 'line-too-long))
+    (t (vector-push-extend octet line) nil)))
+
 (defun read-tls-line (session)
   "Read a line from a TLS SESSION, or NIL at the end.
 An OpenSSL connection must not be used by two threads at once, so it is
 only touched under the TLS lock, and only while input is ready. The
 wait for more input happens outside the lock."
-  (let ((stream (session-stream session))
-        (line (make-array 512 :element-type '(unsigned-byte 8)
-                              :adjustable t :fill-pointer 0)))
+  (let ((stream (session-stream session)) (line (make-line-buffer)))
     (loop
       (bt:with-lock-held ((session-tls-lock session))
         ;; Once closing, reading would mistake our own shutdown for a
@@ -78,34 +95,32 @@ wait for more input happens outside the lock."
         (when (session-closing-since session)
           (return nil))
         (loop while (listen stream)
-              do (let ((octet (read-byte stream)))
-                   (when (= octet 10)
-                     (return-from read-tls-line
-                       (string-right-trim
-                        '(#\Return)
-                        (babel:octets-to-string line :encoding :utf-8 :errorp nil))))
-                   (vector-push-extend octet line))))
+              do (let ((text (add-octet (read-byte stream) line)))
+                   (when text (return-from read-tls-line text)))))
       (sb-sys:wait-until-fd-usable (session-tls-fd session) :input))))
 
 (defun read-client-line (session)
   "Read the next line from SESSION, or NIL at the end."
   (if (session-tls-fd session)
       (read-tls-line session)
-      (read-line (session-stream session) nil nil)))
+      (loop with line = (make-line-buffer)
+            for octet = (read-byte (session-stream session) nil nil)
+            while octet
+            do (let ((text (add-octet octet line)))
+                 (when text (return text))))))
 
 (defun write-client-lines (session lines)
   "Write LINES to SESSION, waiting until they are accepted. Only the
 session's writer thread does this."
   (let ((stream (session-stream session)))
-    (cond
-      ((session-tls-fd session)
-       (bt:with-lock-held ((session-tls-lock session))
-         (dolist (line lines)
-           (write-sequence (octets (format nil "~a~c~c" line #\Return #\Newline))
-                           stream))
-         (force-output stream)))
-      (t (dolist (line lines) (write-line line stream))
-         (force-output stream)))))
+    (flet ((write-all ()
+             (dolist (line lines)
+               (write-sequence (octets (format nil "~a~c~c" line #\Return #\Newline))
+                               stream))
+             (force-output stream)))
+      (if (session-tls-fd session)
+          (bt:with-lock-held ((session-tls-lock session)) (write-all))
+          (write-all)))))
 
 (defun session-prefix (session)
   "Return the nick!user@host source prefix for SESSION."

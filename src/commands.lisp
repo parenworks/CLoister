@@ -11,20 +11,21 @@
 (defun flood-check (session)
   "Return T when SESSION is within the flood limit, recording the command.
 When the limit is exceeded, sends an ERROR and returns NIL so the
-caller drops the line."
+caller drops the line. Clients that keep going are disconnected."
   (let ((now (get-universal-time)))
     (push now (session-flood-timestamps session))
     ;; Prune entries outside the window.
     (setf (session-flood-timestamps session)
           (remove-if (lambda (ts) (< ts (- now *flood-window*)))
                      (session-flood-timestamps session)))
-    (if (<= (length (session-flood-timestamps session)) *flood-limit*)
-        t
-        (progn
-          (send-raw session
-                    (format nil "ERROR :Flood limit exceeded (~a commands in ~a seconds)"
-                            *flood-limit* *flood-window*))
-          nil))))
+    (let ((count (length (session-flood-timestamps session))))
+      (cond
+        ((<= count *flood-limit*) t)
+        ((> count (* 4 *flood-limit*)) (expel session "Excess flood") nil)
+        (t (send-raw session
+                     (format nil "ERROR :Flood limit exceeded (~a commands in ~a seconds)"
+                             *flood-limit* *flood-window*))
+           nil)))))
 
 (defun handle-line (session raw-line)
   "Parse RAW-LINE and dispatch on SESSION. Called with the state lock held.
@@ -44,7 +45,7 @@ Lines from flooded clients are dropped."
     (flet ((command-p (&rest names) (member command names :test #'string=)))
       (cond
         ;; --- Allowed before registration ---
-        ((command-p "PASS") nil)             ; accepted, not enforced yet
+        ((command-p "PASS") (cmd-pass session (first params)))
         ((command-p "NICK") (cmd-nick session (first params)))
         ((command-p "USER") (cmd-user session (first params) (fourth params)))
         ((command-p "CAP") (cmd-cap session params))
@@ -63,6 +64,11 @@ Lines from flooded clients are dropped."
          (cmd-message session command (first params) (second params) tags))
         ((command-p "TOPIC") (cmd-topic session (first params) (second params)))
         ((command-p "MODE") (cmd-mode session params))
+        ((command-p "KICK")
+         (cmd-kick session (first params) (second params) (third params)))
+        ((command-p "KILL") (cmd-kill session (first params) (second params)))
+        ((command-p "KLINE") (cmd-kline session (first params) (second params)))
+        ((command-p "UNKLINE") (cmd-unkline session (first params)))
         ((command-p "NAMES") (cmd-names session (first params)))
         ((command-p "WHO") (cmd-who session (first params)))
         ((command-p "WHOIS") (cmd-whois session (car (last params))))
@@ -119,33 +125,41 @@ Lines from flooded clients are dropped."
       (t (send-numeric session "410" subcmd "Invalid CAP command")))))
 
 (defun try-complete-registration (session)
-  "Send the welcome burst once NICK and USER have both arrived and CAP
-negotiation has ended."
+  "Welcome SESSION once NICK and USER have both arrived and CAP
+negotiation has ended, provided it has logged in if it must."
   (when (and (session-nick session)
              (session-user session)
              (not (session-cap-negotiating-p session))
              (not (session-registered-p session)))
-    (setf (session-registered-p session) t)
-    (send-numeric session "001"
-                  (format nil "Welcome to the ~a Network, ~a"
-                          (config-network *config*) (session-nick session)))
-    (send-numeric session "002"
-                  (format nil "Your host is ~a, running version 0.1.0"
-                          (config-name *config*)))
-    (send-numeric session "003" "This server was created just now")
-    (send-numeric session "004" (config-name *config*) "0.1.0" "i" "bklntov")
-    (send-numeric session "005" "CASEMAPPING=ascii" "CHANTYPES=#&"
-                  "PREFIX=(ov)@+" "CHANMODES=b,k,l,nt" "NICKLEN=30" "CHANNELLEN=50"
-                  (format nil "NETWORK=~a" (config-network *config*))
-                  (format nil "MONITOR=~d" *monitor-limit*)
-                  (format nil "CHATHISTORY=~d" *channel-history-limit*)
-                  "are supported by this server")
-    ;; MOTD
-    (send-numeric session "375" "- Message of the day -")
-    (dolist (line (config-motd *config*))
-      (send-numeric session "372" (format nil "- ~a" line)))
-    (send-numeric session "376" "End of /MOTD command")
-    (notify-monitors (session-nick session))))
+    (cond
+      ((and *login-required* (not (session-account session)))
+       (send-fail session "*" "ACCOUNT_REQUIRED" "You must log in to use this server")
+       (expel session "You must log in to use this server"))
+      (t (welcome session)))))
+
+(defun welcome (session)
+  "Complete SESSION's registration and send the welcome burst."
+  (setf (session-registered-p session) t)
+  (send-numeric session "001"
+                (format nil "Welcome to the ~a Network, ~a"
+                        (config-network *config*) (session-nick session)))
+  (send-numeric session "002"
+                (format nil "Your host is ~a, running version 0.1.0"
+                        (config-name *config*)))
+  (send-numeric session "003" "This server was created just now")
+  (send-numeric session "004" (config-name *config*) "0.1.0" "i" "bklntov")
+  (send-numeric session "005" "CASEMAPPING=ascii" "CHANTYPES=#&"
+                "PREFIX=(ov)@+" "CHANMODES=b,k,l,nt" "NICKLEN=30" "CHANNELLEN=50"
+                (format nil "NETWORK=~a" (config-network *config*))
+                (format nil "MONITOR=~d" *monitor-limit*)
+                (format nil "CHATHISTORY=~d" *channel-history-limit*)
+                "are supported by this server")
+  ;; MOTD
+  (send-numeric session "375" "- Message of the day -")
+  (dolist (line (config-motd *config*))
+    (send-numeric session "372" (format nil "- ~a" line)))
+  (send-numeric session "376" "End of /MOTD command")
+  (notify-monitors (session-nick session)))
 
 (defun disconnect (session reason)
   "Say goodbye for SESSION and forget it. Caller holds the state lock."
@@ -154,11 +168,65 @@ negotiation has ended."
   (when (session-registered-p session)
     (notify-monitors (session-nick session))))
 
+(defun expel (session reason &optional (parting reason))
+  "Disconnect SESSION, telling others REASON and it PARTING."
+  (disconnect session reason)
+  (send-raw session (format nil "ERROR :~a" parting))
+  (close-when-sent session))
+
 (defun cmd-quit (session &optional reason)
   "Disconnect at the client's request."
-  (disconnect session (format nil "Quit: ~a" (or reason "Client quit")))
-  (send-raw session "ERROR :Closing connection")
-  (close-when-sent session))
+  (expel session (format nil "Quit: ~a" (or reason "Client quit")) "Closing connection"))
+
+;;; --- Server administration ---
+
+(defun check-admin (session)
+  (or (admin-p session)
+      (progn (send-numeric session "481" "Permission denied: you're not an administrator")
+             nil)))
+
+(defun server-notice (session format-string &rest args)
+  (send-server session "NOTICE ~a :~a" (session-nick session)
+               (apply #'format nil format-string args)))
+
+(defun cmd-kill (session nick &optional reason)
+  "Let an administrator disconnect NICK."
+  (when (check-admin session)
+    (let ((target (and nick (find-session-by-nick nick))))
+      (cond
+        ((null target) (send-numeric session "401" (or nick "*") "No such nick/channel"))
+        (t (log-event "~a killed ~a: ~a" (session-account session)
+                      (session-prefix target) (or reason "no reason given"))
+           (expel target (format nil "Killed by ~a~@[: ~a~]" (session-nick session) reason)))))))
+
+(defun cmd-kline (session mask &optional reason)
+  "Let an administrator ban addresses matching MASK, or list the bans."
+  (when (check-admin session)
+    (setf mask (address-mask mask))
+    (cond
+      ((null mask)
+       (server-notice session "Banned addresses: ~:[none~;~:*~{~a~^, ~}~]" *server-bans*))
+      ((mask-match-p mask (session-host session))
+       (server-notice session "~a would ban you too, so it was not added" mask))
+      (t (pushnew mask *server-bans* :test #'string=)
+         (save-server-bans)
+         (log-event "~a banned ~a: ~a" (session-account session) mask
+                    (or reason "no reason given"))
+         (server-notice session "Banned ~a" mask)
+         (dolist (target (alexandria:hash-table-values *sessions*))
+           (when (mask-match-p mask (session-host target))
+             (expel target (format nil "Banned~@[: ~a~]" reason))))))))
+
+(defun cmd-unkline (session mask)
+  (when (check-admin session)
+    (setf mask (address-mask mask))
+    (cond
+      ((member mask *server-bans* :test #'equal)
+       (setf *server-bans* (remove mask *server-bans* :test #'string=))
+       (save-server-bans)
+       (log-event "~a unbanned ~a" (session-account session) mask)
+       (server-notice session "Unbanned ~a" mask))
+      (t (server-notice session "~a is not banned" (or mask "*"))))))
 
 ;;; --- Channel commands ---
 
@@ -179,9 +247,14 @@ negotiation has ended."
                (t (return-from mask-match-p nil))))
     (every (lambda (c) (char= c #\*)) (subseq mask m))))
 
+(defparameter *max-channels* 50
+  "Channels one client may be in.")
+
 (defun join-refusal (session channel key)
   "Return the numeric and text refusing SESSION entry to CHANNEL, or NIL."
   (cond
+    ((>= (length (session-channels session)) *max-channels*)
+     '("405" "You have joined too many channels"))
     ((some (lambda (mask) (mask-match-p mask (session-prefix session)))
            (channel-bans channel))
      '("474" "Cannot join channel (+b)"))
@@ -246,13 +319,13 @@ negotiation has ended."
       (let ((key (pop keys)))
         (if (not (valid-channel-name-p name))
             (send-numeric session "403" name "No such channel")
-            (let* ((channel (get-or-create-channel name))
+            (let* ((channel (or (find-channel name) (make-channel :name name)))
                    (refusal (join-refusal session channel key)))
               (cond
                 ((channel-member-p channel session))
                 (refusal
                  (send-numeric session (first refusal) name (second refusal)))
-                (t (join-channel session channel)))))))))
+                (t (join-channel session (get-or-create-channel name))))))))))
 
 (defun cmd-part (session channel-param &optional reason)
   (dolist (name (split-sequence:split-sequence #\, (or channel-param "")))
@@ -268,6 +341,26 @@ negotiation has ended."
            (dolist (member (channel-members-sessions channel))
              (send-raw member line)))
          (leave-channel session channel))))))
+
+(defun cmd-kick (session name nicks &optional reason)
+  "Let a channel operator remove people from a channel."
+  (let ((channel (find-channel name)))
+    (cond
+      ((null channel) (send-numeric session "403" (or name "*") "No such channel"))
+      ((not (channel-member-p channel session))
+       (send-numeric session "442" name "You're not on that channel"))
+      ((not (channel-operator-p channel session))
+       (send-numeric session "482" name "You're not channel operator"))
+      (t (dolist (nick (split-sequence:split-sequence #\, (or nicks "")))
+           (let ((target (find-session-by-nick nick)))
+             (if (and target (channel-member-p channel target))
+                 (let ((line (format nil ":~a KICK ~a ~a :~a" (session-prefix session)
+                                     (channel-name channel) (session-nick target)
+                                     (or reason (session-nick session)))))
+                   (dolist (member (channel-members-sessions channel))
+                     (send-raw member line))
+                   (leave-channel target channel))
+                 (send-numeric session "441" nick name "They aren't on that channel"))))))))
 
 (defun find-message-target (session name)
   "Return the channel or session SESSION may message as NAME. Otherwise
@@ -328,6 +421,8 @@ explain why not and return NIL."
                                   (channel-name channel) topic)))))))
 
 ;;; --- MODE ---
+
+(defparameter *max-channel-bans* 100)
 
 (defun cmd-mode (session params)
   "Handle MODE queries and changes."
@@ -409,8 +504,13 @@ explain why not and return NIL."
                (setf (channel-limit channel) limit)
                t)))
       (#\b (when arg
-             (setf (channel-bans channel) (toggle arg (channel-bans channel)))
-             t)))))
+             (cond
+               ((and adding (>= (length (channel-bans channel)) *max-channel-bans*))
+                (send-numeric session "478" (channel-name channel) "b"
+                              "Channel ban list is full")
+                nil)
+               (t (setf (channel-bans channel) (toggle arg (channel-bans channel)))
+                  t)))))))
 
 ;;; --- WHO / WHOIS ---
 
@@ -451,6 +551,8 @@ explain why not and return NIL."
                                              channel-name))
                                           (session-channels target)))))
           (send-numeric session "312" nick (config-name *config*) "CLoister IRC server")
+          (when (admin-p target)
+            (send-numeric session "313" nick "is a server administrator"))
           (when (session-account target)
             (send-numeric session "330" nick (session-account target) "is logged in as"))
           (when (session-away-p target)

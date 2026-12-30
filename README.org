@@ -36,10 +36,16 @@ All Common Lisp (or Emacs Lisp for clatter.el), all
   server-time, account-tag, batch, echo-message, multi-prefix,
   extended-join, away-notify, MONITOR, draft/multiline and
   draft/chathistory (the last 100 messages of each channel, in memory)
-- SASL PLAIN, offered when there are accounts to log in to
+- Accounts: log in with SASL PLAIN, or =PASS account:password= for clients
+  without SASL. Logins can be made compulsory.
 - TLS
 - Channel topics and modes can be kept across restarts, in an org file
-- Flood control: 30 commands in 10 seconds
+- Flood control: 30 commands in 10 seconds; clients that keep going are
+  disconnected
+- Limits per address: 8 connections at once, 20 new ones a minute, and
+  about 10 failed logins in 10 minutes. 127.0.0.1 is exempt. There is also
+  a limit of 256 connections in total.
+- KICK for channel operators; KILL, KLINE and UNKLINE for administrators
 - Each client has its own outgoing queue, so a slow or stuck client can't
   hold up the others. Clients that stop reading, go silent or never finish
   registering are dropped.
@@ -67,13 +73,32 @@ Connect with clatter.el: =M-x clatter-connect= to =127.0.0.1:6667=.
 
 ** Options
 
-| Option                | Meaning                                              |
-|-----------------------+------------------------------------------------------|
-| =--host=, =--port=    | Listen address (127.0.0.1) and port (6667)           |
-| =--tls-cert=, =--tls-key= | PEM certificate chain and key. All clients use TLS. |
-| =--state FILE=        | Keep channel topics and modes in FILE                |
-| =--users FILE=        | SASL accounts, one =name:hash= per line              |
-| =--hash-user NAME=    | Read a password and print a line for the users file  |
+| Option                    | Meaning                                              |
+|---------------------------+------------------------------------------------------|
+| =--host=, =--port=        | Listen address (127.0.0.1) and port (6667)           |
+| =--tls-cert=, =--tls-key= | PEM certificate chain and key. All clients use TLS.  |
+| =--state FILE=            | Keep channel topics and modes in FILE                |
+| =--users FILE=            | Accounts, one =name:hash= per line                   |
+| =--require-login=         | Only let people with an account in                   |
+| =--admins NAMES=          | Administrator accounts, separated by commas          |
+| =--bans FILE=             | Keep banned addresses in FILE                        |
+| =--hash-user NAME=        | Read a password and print a line for the users file  |
+
+** Opening it to the internet
+
+Use TLS and require logins:
+
+#+BEGIN_SRC bash
+read -rs PW; echo "$PW" | ./cloister --hash-user glenn >> users; unset PW
+./cloister --host 0.0.0.0 --port 6697 --tls-cert fullchain.pem \
+  --tls-key privkey.pem --users users --require-login --admins glenn \
+  --bans bans --state channels.org
+#+END_SRC
+
+Restart it to pick up new accounts or a renewed certificate.
+
+Administrators can use =KILL nick reason=, =KLINE 203.0.113.* reason= to ban
+addresses, =KLINE= alone to list the bans, and =UNKLINE mask=.
 
 ** Test
 

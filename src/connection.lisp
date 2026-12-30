@@ -25,6 +25,20 @@ twice as long.")
   "Every session with an open socket, including those saying goodbye.
 Guarded by the state lock.")
 
+(defvar *log-lock* (bt:make-lock "cloister-log"))
+
+(defun log-event (format-string &rest args)
+  "Log one line, whichever thread calls. Clients supply some of the text,
+so line breaks are removed and it is kept short."
+  (let ((text (substitute-if #\Space (lambda (c) (< (char-code c) 32))
+                             (apply #'format nil format-string args))))
+    (bt:with-lock-held (*log-lock*)
+      (format *error-output* "[cloister] ~a~%" (subseq text 0 (min 300 (length text))))
+      (force-output *error-output*))))
+
+(defvar *deferred* nil
+  "Set by a command to a function to call once the state lock is released.")
+
 (defun hang-up (session &key (write t))
   "Shut SESSION's socket down, waking any thread waiting on it."
   (ignore-errors (iolib:shutdown (session-socket session) :read t :write write)))
@@ -109,5 +123,7 @@ Returns NIL when it is time to stop."
   (loop
     (sleep interval)
     (let ((now (get-universal-time)))
-      (dolist (session (bt:with-lock-held (*state-lock*) *connections*))
+      (dolist (session (bt:with-lock-held (*state-lock*)
+                         (forget-old-visitors)
+                         *connections*))
         (check-connection session now)))))

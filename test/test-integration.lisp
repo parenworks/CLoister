@@ -437,3 +437,184 @@ server's threads see them."
     (is (< (- (get-internal-real-time) start) (* 2 internal-time-units-per-second)))
     (is (every (lambda (client) (null (read-line client nil nil))) clients))
     (mapc #'close clients)))
+
+(defun closed-p (stream)
+  "Read to the end of STREAM. True if the server closed it within 5 seconds."
+  (loop with deadline = (+ (get-universal-time) 5)
+        until (> (get-universal-time) deadline)
+        do (if (listen stream)
+               (unless (read-line stream nil nil) (return t))
+               (handler-case
+                   (if (iolib:wait-until-fd-ready (iolib:socket-os-fd stream) :input 0.2)
+                       (unless (read-line stream nil nil) (return t)))
+                 (error () (return t))))))
+
+(defmacro with-account ((name password) &body body)
+  `(progn (clrhash cloister::*sasl-users*)
+          (cloister:add-sasl-user ,name ,password)
+          (unwind-protect (progn ,@body)
+            (clrhash cloister::*sasl-users*))))
+
+(defun login (stream name password)
+  "Log in with SASL PLAIN and return the replies."
+  (exchange stream "AUTHENTICATE PLAIN")
+  (client-send stream
+               (format nil "AUTHENTICATE ~a"
+                       (cl-base64:string-to-base64-string
+                        (format nil "~a~a~a~a" (code-char 0) name (code-char 0) password))))
+  (loop for line = (read-line stream nil nil)
+        while line collect line
+        until (or (search " 903 " line) (search " 904 " line) (search "ERROR" line))))
+
+(test connections-per-address
+  (with-settings ((cloister::*trusted-addresses* '())
+                  (cloister::*max-per-address* 3))
+    (with-clients ((one "one") (two "two") (three "three"))
+      (let ((extra (connect-client *test-port*)))
+        (is (closed-p extra))
+        (close extra))
+      (is (exchange one "NAMES #x"))
+      ;; Leaving frees the place again.
+      (client-send three "QUIT")
+      (is (closed-p three))
+      (sleep 0.3)
+      (let ((next (connect-client *test-port*)))
+        (is (register-client next "next"))
+        (close next)))))
+
+(test connection-rate
+  (with-settings ((cloister::*trusted-addresses* '())
+                  (cloister::*max-new-per-minute* 4))
+    (with-fixture server-running ()
+      (dotimes (i 4)
+        (let ((client (connect-client *test-port*)))
+          (register-client client "quick")
+          (client-send client "QUIT")
+          (closed-p client)
+          (close client)))
+      (let ((extra (connect-client *test-port*)))
+        (is (closed-p extra))
+        (close extra)))))
+
+(test total-connections
+  (with-settings ((cloister::*max-connections* 2))
+    (with-clients ((one "one") (two "two"))
+      (let ((extra (connect-client *test-port*)))
+        (is (closed-p extra))
+        (close extra)))))
+
+(test login-required
+  (with-account ("Alice" "s3cret:pass")
+    (with-settings ((cloister::*login-required* t))
+      (with-fixture server-running ()
+        ;; Without an account
+        (let ((client (connect-client *test-port*)))
+          (client-send client "NICK guest")
+          (client-send client "USER g 0 * :g")
+          (let ((lines (loop for line = (read-line client nil nil) while line collect line)))
+            (is (saw "FAIL * ACCOUNT_REQUIRED" lines))
+            (is (null (saw " 001 " lines))))
+          (close client))
+        ;; With SASL
+        (let ((client (connect-client *test-port*)))
+          (exchange client "CAP REQ :sasl")
+          (exchange client "NICK alice")
+          (exchange client "USER a 0 * :a")
+          (is (saw " 903 " (login client "alice" "s3cret:pass")))
+          (is (saw " 001 " (exchange client "CAP END")))
+          (close client))
+        ;; With PASS
+        (loop for (password welcome) in '(("alice:s3cret:pass" t) ("alice:wrong" nil))
+              do (let ((client (connect-client *test-port*)))
+                   (client-send client (format nil "PASS ~a" password))
+                   (client-send client "NICK viapass")
+                   (client-send client "USER a 0 * :a")
+                   (let ((lines (loop for line = (read-line client nil nil)
+                                      while line collect line
+                                      until (search " 001 " line))))
+                     (is (eq welcome (and (saw " 001 " lines) t))))
+                   (close client)))))
+    ;; Requiring logins with no accounts would lock everyone out.
+    (clrhash cloister::*sasl-users*)
+    (with-settings ((cloister::*login-required* t))
+      (signals error (cloister:start :host "127.0.0.1" :port *test-port*)))))
+
+(test password-guessing
+  (with-account ("alice" "right")
+    (with-settings ((cloister::*trusted-addresses* '())
+                    (cloister::*max-failed-logins* 4))
+      (with-fixture server-running ()
+        (flet ((guess (times)
+                 (let ((client (connect-client *test-port*)))
+                   (exchange client "CAP REQ :sasl")
+                   (loop repeat times do (login client "alice" "wrong"))
+                   (prog1 (and (= times 3) (read-line client nil nil))
+                     (close client)))))
+          (is (equal "ERROR :Too many failed logins" (guess 3)))
+          (guess 1)
+          ;; Even the right password is refused from this address now.
+          (let ((client (connect-client *test-port*)))
+            (exchange client "CAP REQ :sasl")
+            (is (saw "ERROR :Too many failed logins from your address"
+                     (login client "alice" "right")))
+            (close client)))))))
+
+(test server-administration
+  (uiop:with-temporary-file (:pathname path)
+    (with-account ("boss" "pw")
+      (with-settings ((cloister::*admins* '("Boss"))
+                      (cloister::*server-bans-file* path)
+                      (cloister::*server-bans* '()))
+        (with-fixture server-running ()
+          (let ((boss (connect-client *test-port*))
+                (bob (register-client (connect-client *test-port*) "bob")))
+            (client-send boss "PASS boss:pw")
+            (register-client boss "boss")
+            (is (saw " 481 " (exchange bob "KILL boss")))
+            (is (saw " 481 " (exchange bob "KLINE 10.*")))
+            (is (saw " 313 bob boss " (exchange bob "WHOIS boss")))
+            (exchange boss "KILL bob :enough")
+            (is (saw "ERROR :Killed by boss: enough"
+                     (loop for line = (read-line bob nil nil) while line collect line)))
+            (is (saw "would ban you too" (exchange boss "KLINE 127.*")))
+            (is (saw "Banned 10.1.*" (exchange boss "KLINE *!*@10.1.* :spam")))
+            (is (cloister::server-banned-p "10.1.2.3"))
+            (is (not (cloister::server-banned-p "10.2.1.3")))
+            (is (equal '("10.1.*") (uiop:read-file-lines path)))
+            (is (saw "Banned addresses: 10.1.*" (exchange boss "KLINE")))
+            (exchange boss "UNKLINE 10.1.*")
+            (is (null (uiop:read-file-lines path)))
+            (close boss) (close bob)))))))
+
+(test banned-address-cannot-connect
+  (with-settings ((cloister::*server-bans* '("127.0.0.*")))
+    (with-fixture server-running ()
+      (let ((client (connect-client *test-port*)))
+        (is (closed-p client))
+        (close client)))))
+
+(test kick
+  (with-clients ((alice "alice") (bob "bob"))
+    (exchange alice "JOIN #x")
+    (exchange bob "JOIN #x")
+    (is (saw " 482 " (exchange bob "KICK #x alice")))
+    (exchange alice "KICK #x bob :out")
+    (is (saw ":alice!alice@127.0.0.1 KICK #x bob :out" (drain bob)))
+    (is (saw " 404 " (exchange bob "PRIVMSG #x :hi")))
+    (is (saw " 441 " (exchange alice "KICK #x bob")))))
+
+(test oversized-lines-and-floods-disconnect
+  (with-clients ((alice "alice") (bob "bob"))
+    ;; A line that never ends must not be held in memory for ever.
+    (ignore-errors
+     (client-send alice (make-string 20000 :initial-element #\x)))
+    (is (closed-p alice))
+    (setf cloister::*flood-limit* 10)
+    (ignore-errors (dotimes (i 100) (client-send bob "PING x")))
+    (is (closed-p bob))))
+
+(test refused-joins-leave-no-channel-behind
+  (with-settings ((cloister::*max-channels* 2))
+    (with-clients ((alice "alice"))
+      (is (saw " 405 " (exchange alice "JOIN #a,#b,#c")))
+      (is (null (cloister::find-channel "#c"))))))

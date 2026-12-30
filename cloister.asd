@@ -33,6 +33,7 @@ server-time, batch, echo-message, and draft/multiline."
                  (:file "registry")
                  (:file "caps")
                  (:file "routing")
+                 (:file "access")
                  (:file "sasl")
                  (:file "monitor")
                  (:file "history")

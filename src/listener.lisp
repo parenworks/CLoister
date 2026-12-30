@@ -25,8 +25,7 @@
 
 (defun log-error (context error)
   "Report ERROR raised while doing CONTEXT, so failures are never silent."
-  (format *error-output* "~&[cloister] Error ~a: ~a~%" context error)
-  (force-output *error-output*))
+  (log-event "Error ~a: ~a" context error))
 
 (defun handle-line-safely (session line)
   "Handle LINE, keeping SESSION connected if the command fails."
@@ -41,10 +40,13 @@
             while line
             do (setf (session-last-heard session) (get-universal-time))
                (when (plusp (length line))
-                 (bt:with-lock-held (*state-lock*)
-                   ;; After QUIT the session is gone and the rest is ignored.
-                   (when (gethash (session-uid session) *sessions*)
-                     (handle-line-safely session line)))))
+                 (let ((*deferred* nil))
+                   (bt:with-lock-held (*state-lock*)
+                     ;; After QUIT the session is gone and the rest is ignored.
+                     (when (gethash (session-uid session) *sessions*)
+                       (handle-line-safely session line)))
+                   (when *deferred* (funcall *deferred*)))))
+    (line-too-long () (drop session "Line too long"))
     ;; The client vanished, or we hung up on it.
     (error () nil)))
 
@@ -92,17 +94,19 @@ handshake cannot hold up other clients."
          (when session (run-session session)))
     (ignore-errors (close socket :abort t))
     (bt:with-lock-held (*state-lock*)
+      (depart host)
       (setf *connection-threads*
             (remove (bt:current-thread) *connection-threads* :test #'eq)))))
 
 (defun start-connection (socket)
-  "Spawn the thread serving the accepted SOCKET."
-  (let ((host (handler-case (format nil "~a" (iolib:remote-host socket))
-                (error () "unknown"))))
+  "Spawn the thread serving the accepted SOCKET, if its address may connect."
+  (let ((host (iolib:address-to-string (iolib:remote-host socket))))
     (bt:with-lock-held (*state-lock*)
-      (push (bt:make-thread (lambda () (serve-connection socket host))
-                            :name (format nil "cloister-~a" host))
-            *connection-threads*))))
+      (if (admit host)
+          (push (bt:make-thread (lambda () (serve-connection socket host))
+                                :name (format nil "cloister-~a" host))
+                *connection-threads*)
+          (close socket :abort t)))))
 
 (defun accept-loop ()
   "Accept connections until the listen socket closes. A connection that
@@ -123,6 +127,8 @@ cannot be set up is dropped without stopping the server."
   "Start the CLoister server. HOST and PORT default to the config.
 When TLS-CERT and TLS-KEY are provided, wrap the listener in TLS."
   (when *server-socket* (error "CLoister is already running"))
+  (when (and *login-required* (not (sasl-enabled-p)))
+    (error "Logins are required, but there are no accounts"))
   (let ((listen-host (or host (config-host *config*)))
         (listen-port (or port (config-port *config*))))
     ;; Check the files ourselves: OpenSSL's failure to read them only
@@ -158,9 +164,10 @@ When TLS-CERT and TLS-KEY are provided, wrap the listener in TLS."
           (let ((interval *watchdog-interval*))
             (bt:make-thread (lambda () (watchdog-loop interval))
                             :name "cloister-watchdog")))
-    (format *error-output* "~&[cloister] Listening on ~a:~a~%"
-            listen-host listen-port)
-    (force-output *error-output*)))
+    (log-event "Listening on ~a:~a~:[~; with TLS~]" listen-host listen-port tls-cert)
+    (unless (or tls-cert (alexandria:starts-with-subseq "127." listen-host)
+                (string= listen-host "localhost"))
+      (log-event "Warning: without TLS, passwords and messages can be read in transit"))))
 
 (defun wait-for-connections (seconds)
   "Give connection threads up to SECONDS to finish."
@@ -183,7 +190,7 @@ When TLS-CERT and TLS-KEY are provided, wrap the listener in TLS."
     (dolist (thread (shiftf *connection-threads* '()))
       (ignore-errors (bt:destroy-thread thread)))
     (setf *connections* '())
+    (clrhash *visitors*)
     (clear-registry))
-  (format *error-output* "~&[cloister] Stopped~%")
-  (force-output *error-output*)
+  (log-event "Stopped")
   t)
